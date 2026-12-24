@@ -202,8 +202,8 @@ private:
     }
 };
 
-// Direct Linux GPIO v2 character-device button (zero libgpiod version mismatch).
-// Short press -> pending_short_press; hold >= hold_sec -> pending_long_press.
+// Direct Linux GPIO v2 level-sampled button (immune to heavy switch bounce).
+// Short press -> pending_short; hold >= hold_ms -> pending_long.
 class GpioButton {
 public:
     std::atomic<bool> pending_short{false};
@@ -211,9 +211,10 @@ public:
 
     ~GpioButton() { stop(); }
 
-    bool start(unsigned int pin, int hold_ms = 3000, int debounce_ms = 120) {
+    bool start(unsigned int pin, int hold_ms = 3000, int stable_ms = 40) {
         hold_ms_ = hold_ms;
-        debounce_ms_ = debounce_ms;
+        // Clamp stable window sensibly even if caller passes a larger value
+        stable_ms_ = std::clamp(stable_ms, 20, 60);
 
         const char* chips[] = {"/dev/gpiochip0", "/dev/gpiochip4"};
         int chip_fd = -1;
@@ -223,6 +224,7 @@ public:
         }
         if (chip_fd < 0) {
             std::printf("[Button] No /dev/gpiochip* accessible; running without GPIO button.\n");
+            std::fflush(stdout);
             return false;
         }
 
@@ -230,13 +232,14 @@ public:
         req.offsets[0] = pin;
         req.num_lines = 1;
         std::strncpy(req.consumer, "littlefriend", sizeof(req.consumer) - 1);
+        // No edge interrupts: level-polling is completely immune to switch bounce storms
         req.config.flags = GPIO_V2_LINE_FLAG_INPUT |
                            GPIO_V2_LINE_FLAG_BIAS_PULL_UP |
-                           GPIO_V2_LINE_FLAG_ACTIVE_LOW |
-                           GPIO_V2_LINE_FLAG_EDGE_BOTH;
+                           GPIO_V2_LINE_FLAG_ACTIVE_LOW;
 
         if (ioctl(chip_fd, GPIO_V2_GET_LINE_IOCTL, &req) < 0) {
             std::printf("[Button] Could not request GPIO %u: %s\n", pin, std::strerror(errno));
+            std::fflush(stdout);
             close(chip_fd);
             return false;
         }
@@ -244,8 +247,9 @@ public:
 
         line_fd_ = req.fd;
         stopping_ = false;
-        std::printf("[Button] Active on GPIO %u (short=sleep, %ds hold=shutdown)\n",
-                    pin, hold_ms / 1000);
+        std::printf("[Button] Active on GPIO %u (poll, pull-up, %dms settle, %ds hold)\n",
+                    pin, stable_ms_, hold_ms_ / 1000);
+        std::fflush(stdout);
         thread_ = std::thread(&GpioButton::run, this);
         return true;
     }
@@ -262,7 +266,7 @@ public:
 private:
     int line_fd_ = -1;
     int hold_ms_ = 3000;
-    int debounce_ms_ = 120;
+    int stable_ms_ = 40;
     std::atomic<bool> stopping_{false};
     std::thread thread_;
 
@@ -272,41 +276,70 @@ private:
             .count();
     }
 
-    void run() {
-        bool pressed = false;
-        bool hold_fired = false;
-        int64_t pressed_at = 0;
-        int64_t last_edge_at = 0;
+    bool read_pressed() const {
+        gpio_v2_line_values vals{};
+        vals.mask = 1ULL;
+        if (ioctl(line_fd_, GPIO_V2_LINE_GET_VALUES_IOCTL, &vals) < 0) {
+            return false;
+        }
+        // ACTIVE_LOW is applied by the kernel -> 1 = shorted to GND (pressed)
+        return (vals.bits & 1ULL) != 0;
+    }
 
-        pollfd pfd{line_fd_, POLLIN, 0};
-        gpio_v2_line_event ev{};
+    void run() {
+        constexpr int kPollMs = 10;
+        const int required_samples = std::max(2, stable_ms_ / kPollMs);
+
+        bool stable_pressed = read_pressed();
+        bool candidate = stable_pressed;
+        int candidate_count = 0;
+
+        bool hold_fired = false;
+        int64_t pressed_at = stable_pressed ? now_ms() : 0;
 
         while (!stopping_) {
-            int pr = poll(&pfd, 1, 100);
-            int64_t t = now_ms();
+            std::this_thread::sleep_for(std::chrono::milliseconds(kPollMs));
+            bool raw = read_pressed();
 
-            if (pr > 0 && (pfd.revents & POLLIN)) {
-                while (read(line_fd_, &ev, sizeof(ev)) == sizeof(ev)) {
-                    if (t - last_edge_at < debounce_ms_) continue;
-                    last_edge_at = t;
+            if (raw != stable_pressed) {
+                if (raw == candidate) {
+                    ++candidate_count;
+                } else {
+                    candidate = raw;
+                    candidate_count = 1;
+                }
 
-                    if (ev.id == GPIO_V2_LINE_EVENT_RISING_EDGE) {
-                        // ACTIVE_LOW -> rising edge = button pressed
-                        pressed = true;
-                        hold_fired = false;
+                if (candidate_count >= required_samples) {
+                    stable_pressed = raw;
+                    candidate_count = 0;
+                    int64_t t = now_ms();
+
+                    if (stable_pressed) {
                         pressed_at = t;
-                    } else if (ev.id == GPIO_V2_LINE_EVENT_FALLING_EDGE) {
-                        if (pressed && !hold_fired) {
+                        hold_fired = false;
+                        std::printf("[Button] DOWN\n");
+                        std::fflush(stdout);
+                    } else {
+                        std::printf("[Button] UP (held %lldms)\n",
+                                    static_cast<long long>(t - pressed_at));
+                        std::fflush(stdout);
+                        if (!hold_fired && pressed_at > 0) {
                             pending_short = true;
                         }
-                        pressed = false;
+                        pressed_at = 0;
                         hold_fired = false;
                     }
                 }
+            } else {
+                candidate = stable_pressed;
+                candidate_count = 0;
             }
 
-            if (pressed && !hold_fired && (t - pressed_at) >= hold_ms_) {
+            if (stable_pressed && !hold_fired && pressed_at > 0 &&
+                (now_ms() - pressed_at) >= hold_ms_) {
                 hold_fired = true;
+                std::printf("[Button] HOLD -> shutdown\n");
+                std::fflush(stdout);
                 pending_long = true;
             }
         }
@@ -321,9 +354,9 @@ public:
             std::printf("[Backlight] %s\n", on ? "ON" : "OFF");
             return;
         }
-        const char* cmd = on ? "pinctrl set 18 op dh >/dev/null 2>&1"
-                             : "pinctrl set 18 op dl >/dev/null 2>&1";
+        const char* cmd = on ? "pinctrl set 18 op dh" : "pinctrl set 18 op dl";
         int rc = std::system(cmd);
-        (void)rc;
+        std::printf("[Backlight] %s (rc=%d)\n", on ? "ON" : "OFF", rc);
+        std::fflush(stdout);
     }
 };
