@@ -6,6 +6,7 @@
 #include <mpv/client.h>
 #include <mpv/render_gl.h>
 #include <signal.h>
+#include <strings.h>
 
 #include <algorithm>
 #include <atomic>
@@ -186,7 +187,8 @@ struct App {
         state.save();
     }
 
-    void play_index(int sh_idx, int se_idx, int ep_idx, double start_sec = 0.0) {
+void play_index(int sh_idx, int se_idx, int ep_idx,
+                    double start_sec = 0.0, bool start_paused = false) {
         if (!has_media()) return;
         sh_idx = std::clamp(sh_idx, 0, static_cast<int>(lib.shows.size()) - 1);
         const auto& sh = lib.shows[sh_idx];
@@ -203,7 +205,10 @@ struct App {
         const Episode& ep = se.episodes[ep_idx];
         cur_time = start_sec;
         duration = ep.duration_sec;
-        is_paused = 0;
+        is_paused = start_paused ? 1 : 0;
+
+        // Set pause state BEFORE loadfile so booting in OFF position makes zero sound
+        mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &is_paused);
 
         if (start_sec > 1.0) {
             std::string opt = "start=" + std::to_string(start_sec);
@@ -214,16 +219,14 @@ struct App {
             mpv_command(mpv, cmd);
         }
 
-        int unpause = 0;
-        mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &unpause);
-
         state.update_episode(ep.show_key, ep.rel_path, start_sec, ep.duration_sec, false);
         state.save();
-        std::printf("[Play] %s S%02dE%02d - %s (start=%.1fs)\n",
-                    ep.show_title.c_str(), ep.season, ep.episode, ep.title.c_str(), start_sec);
+        std::printf("[Play] %s S%02dE%02d - %s (start=%.1fs%s)\n",
+                    ep.show_title.c_str(), ep.season, ep.episode, ep.title.c_str(),
+                    start_sec, start_paused ? ", paused" : "");
     }
 
-    void restore_last() {
+    void restore_last(bool start_paused = false) {
         if (!has_media()) return;
         int sh_i = lib.find_show(state.last_show_key);
         if (sh_i < 0) sh_i = 0;
@@ -232,11 +235,11 @@ struct App {
         if (it != state.show_resume.end()) {
             int s = 0, se = 0, e = 0;
             if (lib.find_episode(it->second.rel_path, s, se, e)) {
-                play_index(s, se, e, it->second.pos_sec);
+                play_index(s, se, e, it->second.pos_sec, start_paused);
                 return;
             }
         }
-        play_index(sh_i, 0, 0, 0.0);
+        play_index(sh_i, 0, 0, 0.0, start_paused);
     }
 
     void switch_channel(int dir) {
@@ -314,6 +317,10 @@ struct App {
 // ---------- Main ----------
 
 int main(int argc, char** argv) {
+    // Line-buffer stdout so every printf appears in journalctl immediately
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    std::setvbuf(stderr, nullptr, _IOLBF, 0);
+    
     std::string media_root = (argc >= 2) ? argv[1] : "/video";
     const char* hwdec_mode = (argc >= 3) ? argv[2] : "no";
 
@@ -327,7 +334,7 @@ int main(int argc, char** argv) {
     }
 
     const char* driver = SDL_GetCurrentVideoDriver();
-    const bool is_kmsdrm = driver && std::strcmp(driver, "kmsdrm") == 0;
+    const bool is_kmsdrm = driver && strcasecmp(driver, "kmsdrm") == 0;
     std::printf("[SDL] Driver: %s | Media: %s\n", driver ? driver : "?", media_root.c_str());
 
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
@@ -485,13 +492,14 @@ int main(int argc, char** argv) {
 
     GpioButton button;
     if (app.is_pi) {
-        button.start(GPIO_BUTTON_PIN, 3000, 120);
+        button.start(GPIO_BUTTON_PIN, 40);
     }
 
-    // Start playing immediately from saved spot
     float now = SDL_GetTicks() / 1000.0f;
-    app.mode = UIMode::Hidden;
-    app.restore_last();
+    const bool boot_off = button.active() && !button.is_on.load();
+    Backlight::set_on(!boot_off, app.is_pi);
+    app.restore_last(boot_off);
+    app.mode = boot_off ? UIMode::Sleep : (app.has_media() ? UIMode::Hidden : UIMode::Library);
 
     // If no media exists, open Settings/empty state so user sees feedback
     if (!app.has_media()) {
@@ -518,17 +526,14 @@ int main(int argc, char** argv) {
         float inst_fps = 1.0f / dt;
         smooth_fps = smooth_fps * 0.90f + inst_fps * 0.10f;
 
-        // 1. Hardware button events (handled safely on main thread!)
-        if (button.pending_short.exchange(false)) {
-            if (app.mode == UIMode::Sleep) {
-                app.wake_from_sleep(now);
-            } else if (app.mode != UIMode::ShuttingDown) {
-                app.enter_sleep();
-            }
-        }
-        if (button.pending_long.exchange(false)) {
+        // 1. Hardware latching switch (handled on main thread)
+        if (button.pending_change.exchange(false)) {
             if (app.mode != UIMode::ShuttingDown) {
-                app.trigger_shutdown(now);
+                if (button.is_on.load()) {
+                    app.wake_from_sleep(now);
+                } else {
+                    app.enter_sleep();
+                }
             }
         }
 
