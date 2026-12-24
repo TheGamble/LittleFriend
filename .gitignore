@@ -1,25 +1,59 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-venv/
-.venv/
-env/
+# C++ / CMake build output
+build/
+poc/build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+Makefile
+*.o
+*.obj
+*.a
+*.so
 
-# Project / Test Data
+# Vendored dependencies (cloned during bootstrap)
+third_party/
+poc/third_party/
+
+# Local media, preprocessing output & temp files
+in/
+out/
 test_media/
 *.mp4
 *.mkv
+*.m4v
 *.avi
-*.json
-!web/static/manifest.json
+*.mov
+*.wmv
+*.ts
+*.webm
+*.part.mp4
+*.part.jpg
+*.tmp
 
-# Local config & SSL
+# Runtime state & generated manifests
+.littlefriend_state.json
+.littlefriend_state.json.tmp
+test_state.json
+library.json
+
+# Python (tools/preprocess.py)
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Secrets / local config
 .env
-/etc/tinytv/
 *.pem
+*.key
 
-# OS / Editor
+# Editor / OS clutter
+.vscode/
+.idea/
 .DS_Store
 Thumbs.db
-.vscode/
+*.swp
+*.swo
+*~
