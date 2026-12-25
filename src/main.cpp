@@ -226,6 +226,58 @@ static GLuint create_static_program(GLint& out_pos, GLint& out_uv,
     return prog;
 }
 
+static GLuint create_polish_program(GLint& out_pos, GLint& out_uv,
+                                    GLint& out_scan, GLint& out_vig) {
+    static const char* VS = R"(
+        attribute vec2 aPos;
+        attribute vec2 aUV;
+        varying vec2 vLand;
+        void main() {
+            vLand = aUV * 2.0 - 1.0;
+            gl_Position = vec4(aPos, 0.0, 1.0);
+        }
+    )";
+    static const char* FS = R"(
+        #ifdef GL_FRAGMENT_PRECISION_HIGH
+        precision highp float;
+        #else
+        precision mediump float;
+        #endif
+        varying vec2 vLand;
+        uniform float uScanlines;  // 0.0 = off, ~0.09 = subtle strength
+        uniform float uVignette;   // 0.0 = off, ~0.42 = soft bezel blend
+
+        void main() {
+            vec2 uv = vLand * 0.5 + 0.5;
+
+            // sin()-free 240p-style scanline wave (2px period on 480p height)
+            float line = abs(fract(uv.y * 240.0) - 0.5) * 2.0;
+            float scan = smoothstep(0.35, 0.95, line) * uScanlines;
+
+            // Soft oval corner darkening (no pow() for VideoCore IV safety)
+            vec2 d = vLand * vec2(0.95, 1.02);
+            float r2 = dot(d, d);
+            float vig = smoothstep(0.55, 1.55, r2) * uVignette;
+
+            float alpha = clamp(scan + vig, 0.0, 0.65);
+            gl_FragColor = vec4(0.0, 0.0, 0.0, alpha);
+        }
+    )";
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, VS);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, FS);
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    out_pos = glGetAttribLocation(prog, "aPos");
+    out_uv = glGetAttribLocation(prog, "aUV");
+    out_scan = glGetUniformLocation(prog, "uScanlines");
+    out_vig = glGetUniformLocation(prog, "uVignette");
+    return prog;
+}
+
 static void fmt_time(double sec, char* buf, size_t len) {
     if (sec < 0) sec = 0;
     int s = static_cast<int>(sec);
@@ -285,6 +337,8 @@ struct App {
     float static_start = 0.0f;
     float ch_stamp_until = 0.0f;
     float ch_stamp_start = 0.0f;
+    bool pending_resume_pill = false;
+    float resume_pill_until = 0.0f;
 
     double cur_time = 0.0;
     double duration = 0.0;
@@ -439,6 +493,7 @@ void play_index(int sh_idx, int se_idx, int ep_idx,
         crt_anim = CrtAnim::PowerOn;
         crt_start = now;
         pending_backlight_on = true;
+        pending_resume_pill = (cur_time > 5.0);
         std::printf("[Power] CRT warm-up -> wake\n");
     }
 
@@ -532,6 +587,8 @@ int main(int argc, char** argv) {
     GLuint crt_prog = create_crt_program(crt_pos, crt_uv, crt_sx, crt_sy, crt_glow, crt_mask);
     GLint st_pos = -1, st_uv = -1, st_time = -1, st_int = -1;
     GLuint static_prog = create_static_program(st_pos, st_uv, st_time, st_int);
+    GLint pol_pos = -1, pol_uv = -1, pol_scan = -1, pol_vig = -1;
+    GLuint polish_prog = create_polish_program(pol_pos, pol_uv, pol_scan, pol_vig);
 
     static const GLfloat QUAD_UPRIGHT[16] = {
         -1.0f, -1.0f, 0.0f, 0.0f,
@@ -651,6 +708,7 @@ int main(int argc, char** argv) {
         app.crt_anim = CrtAnim::PowerOn;
         app.crt_start = now;
         app.pending_backlight_on = true;
+        app.pending_resume_pill = (app.cur_time > 5.0);
     }
     app.mode = boot_off ? UIMode::Sleep : (app.has_media() ? UIMode::Hidden : UIMode::Library);
 
@@ -838,6 +896,26 @@ int main(int argc, char** argv) {
         glDisable(GL_CULL_FACE);
         glActiveTexture(GL_TEXTURE0);
 
+        // 6b. Subtle CRT micro-scanlines + bezel edge vignette (over video only)
+        if (app.has_media() && (app.state.scanlines || app.state.vignette)) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glUseProgram(polish_prog);
+            glUniform1f(pol_scan, app.state.scanlines ? 0.09f : 0.0f);
+            glUniform1f(pol_vig, app.state.vignette ? 0.42f : 0.0f);
+
+            glBindBuffer(GL_ARRAY_BUFFER, quad_vbo);
+            glEnableVertexAttribArray(static_cast<GLuint>(pol_pos));
+            glEnableVertexAttribArray(static_cast<GLuint>(pol_uv));
+            glVertexAttribPointer(static_cast<GLuint>(pol_pos), 2, GL_FLOAT, GL_FALSE,
+                                  4 * sizeof(GLfloat), reinterpret_cast<void*>(0));
+            glVertexAttribPointer(static_cast<GLuint>(pol_uv), 2, GL_FLOAT, GL_FALSE,
+                                  4 * sizeof(GLfloat), reinterpret_cast<void*>(2 * sizeof(GLfloat)));
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDisableVertexAttribArray(static_cast<GLuint>(pol_pos));
+            glDisableVertexAttribArray(static_cast<GLuint>(pol_uv));
+        }
+
         // 7. Software nightstand brightness dimming (0% dim at 1.0, up to 80% dim at 0.2)
         const float dim_a = std::clamp(1.0f - app.state.brightness, 0.0f, 0.80f);
         if (dim_a > 0.01f) {
@@ -883,9 +961,11 @@ int main(int argc, char** argv) {
 
         // 8. Render UI into upright 640x480 FBO when any UI layer is visible
         const bool show_ch_stamp = (app.has_media() && now < app.ch_stamp_until);
+        const bool show_resume_pill = (app.has_media() && now < app.resume_pill_until && !show_ch_stamp);
         const bool draw_ui =
             (app.crt_anim == CrtAnim::None) &&
-            ((app.mode != UIMode::Hidden) || app.state.debug_overlay || show_ch_stamp);
+            ((app.mode != UIMode::Hidden) || app.state.debug_overlay || show_ch_stamp || show_resume_pill);
+        
         if (draw_ui) {
             glBindFramebuffer(GL_FRAMEBUFFER, ui_fbo);
             glViewport(0, 0, UI_W, UI_H);
@@ -949,6 +1029,33 @@ int main(int argc, char** argv) {
                 ImGui::TextColored(ImVec4(0.28f, 0.92f, 0.46f, 1.0f), "%s", ch_num);
                 ImGui::SameLine(0.0f, 12.0f);
                 ImGui::TextColored(ImVec4(0.92f, 0.94f, 0.96f, 1.0f), "%s", ch_name.c_str());
+                ImGui::End();
+                ImGui::PopStyleColor();
+                ImGui::PopStyleVar(3);
+            }
+
+            // ---- Warm "Resumed MM:SS" Wake Pill (top-center safe arch) ----
+            if (show_resume_pill) {
+                float rem = app.resume_pill_until - now;
+                float alpha = (rem < 0.5f) ? std::clamp(rem / 0.5f, 0.0f, 1.0f) : 1.0f;
+
+                char t_res[16], rmsg[48];
+                fmt_time(app.cur_time, t_res, sizeof(t_res));
+                std::snprintf(rmsg, sizeof(rmsg), "Resumed  %s", t_res);
+
+                float rw = ImGui::CalcTextSize(rmsg).x + 28.0f;
+                float ry = app.state.debug_overlay ? 52.0f : 22.0f;
+
+                ImGui::SetNextWindowPos(ImVec2((UI_W - rw) * 0.5f, ry));
+                ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 7.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
+                ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.05f, 0.06f, 0.09f, 0.78f));
+                ImGui::Begin("##resumepill", nullptr,
+                             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                             ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs);
+                ImGui::TextColored(COL_AMBER_HI, "%s", rmsg);
                 ImGui::End();
                 ImGui::PopStyleColor();
                 ImGui::PopStyleVar(3);
@@ -1219,7 +1326,7 @@ int main(int argc, char** argv) {
             // ---- MODE: SETTINGS (Brightness, Auto-Hide, Debug, Sleep, Shutdown) ----
             else if (app.mode == UIMode::Settings) {
                 const float sw = 460.0f;
-                const float sh = 376.0f;
+                const float sh = 406.0f;
                 ImGui::SetNextWindowPos(ImVec2((UI_W - sw) * 0.5f, (UI_H - sh) * 0.5f));
                 ImGui::SetNextWindowSize(ImVec2(sw, sh));
                 ImGui::Begin("##settings", nullptr,
@@ -1270,6 +1377,13 @@ int main(int argc, char** argv) {
 
                 // Debug Overlay toggle (FPS / frame time / resolution)
                 if (ImGui::Checkbox("Show Debug Overlay (FPS / Res)", &app.state.debug_overlay)) {
+                    app.state.save();
+                }
+                if (ImGui::Checkbox("CRT Scanlines", &app.state.scanlines)) {
+                    app.state.save();
+                }
+                ImGui::SameLine(0.0f, 24.0f);
+                if (ImGui::Checkbox("Edge Vignette", &app.state.vignette)) {
                     app.state.save();
                 }
 
@@ -1470,6 +1584,11 @@ int main(int argc, char** argv) {
                         int p = 0;
                         mpv_set_property(app.mpv, "pause", MPV_FORMAT_FLAG, &p);
                         app.is_paused = 0;
+                        
+                    }
+                    if (app.pending_resume_pill) {
+                        app.resume_pill_until = now + 2.4f;
+                        app.pending_resume_pill = false;
                     }
                 }
             }
@@ -1496,6 +1615,7 @@ int main(int argc, char** argv) {
     glDeleteProgram(dim_prog);
     glDeleteProgram(crt_prog);
     glDeleteProgram(static_prog);
+    glDeleteProgram(polish_prog);
     glDeleteFramebuffers(1, &ui_fbo);
     glDeleteTextures(1, &ui_tex);
 

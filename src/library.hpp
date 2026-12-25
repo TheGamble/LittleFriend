@@ -216,6 +216,8 @@ public:
     float brightness = 1.0f;       // 0.20 .. 1.00 (software night dimming)
     int hud_timeout_sec = 5;       // 3, 5, 8, or 0 (never auto-hide)
     bool debug_overlay = false;    // FPS / frame time / res toggle
+    bool scanlines = true;         // Subtle 240p-style CRT scanlines
+    bool vignette = true;          // Soft corner darkening matching bezel
 
     std::map<std::string, ShowResume> show_resume;
     std::map<std::string, EpProgress> ep_progress;
@@ -230,6 +232,8 @@ public:
             brightness = std::clamp(d.value("brightness", 1.0f), 0.20f, 1.0f);
             hud_timeout_sec = d.value("hud_timeout_sec", 5);
             debug_overlay = d.value("debug_overlay", false);
+            scanlines = d.value("scanlines", true);
+            vignette = d.value("vignette", true);
 
             if (d.contains("show_resume") && d["show_resume"].is_object()) {
                 for (auto& [k, v] : d["show_resume"].items()) {
@@ -266,6 +270,8 @@ public:
         d["brightness"] = brightness;
         d["hud_timeout_sec"] = hud_timeout_sec;
         d["debug_overlay"] = debug_overlay;
+        d["scanlines"] = scanlines;
+        d["vignette"] = vignette;
 
         json sr = json::object();
         for (const auto& [k, v] : show_resume) {
