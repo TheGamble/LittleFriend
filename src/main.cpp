@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 
 #include "hardware.hpp"
@@ -25,8 +26,8 @@
 
 static constexpr int UI_W = 640;
 static constexpr int UI_H = 480;
-static constexpr float SAFE_X = 28.0f;
-static constexpr float SAFE_Y = 26.0f;
+static constexpr float SAFE_X = 36.0f;
+static constexpr float SAFE_Y = 28.0f;
 static constexpr unsigned int GPIO_BUTTON_PIN = 26;
 
 static std::atomic<bool> g_running{true};
@@ -288,6 +289,20 @@ static void fmt_time(double sec, char* buf, size_t len) {
     }
 }
 
+static void fmt_clock(char* buf, size_t len) {
+    std::time_t t = std::time(nullptr);
+    std::tm* lt = std::localtime(&t);
+    if (!lt) {
+        buf[0] = '\0';
+        return;
+    }
+    int hr = lt->tm_hour;
+    const char* ampm = (hr >= 12) ? "PM" : "AM";
+    hr = hr % 12;
+    if (hr == 0) hr = 12;
+    std::snprintf(buf, len, "%d:%02d %s", hr, lt->tm_min, ampm);
+}
+
 static void draw_gear_icon(ImDrawList* dl, ImVec2 center, float r, ImU32 col) {
     const int teeth = 8;
     const float tooth_len = r * 0.38f;
@@ -339,6 +354,8 @@ struct App {
     float ch_stamp_start = 0.0f;
     bool pending_resume_pill = false;
     float resume_pill_until = 0.0f;
+    float sleep_timer_end = 0.0f;   // 0.0f = off
+    float sleep_dim_mult = 1.0f;    // fades 1.0 -> 0.0 over final 15s of sleep timer
 
     double cur_time = 0.0;
     double duration = 0.0;
@@ -463,14 +480,19 @@ void play_index(int sh_idx, int se_idx, int ep_idx,
         }
     }
 
-    void enter_sleep(float now) {
+    void enter_sleep(float now, double rewind_sec = 0.0) {
         if (mode == UIMode::Sleep || mode == UIMode::ShuttingDown ||
             crt_anim == CrtAnim::PowerOff) return;
+        sleep_timer_end = 0.0f;
+        sleep_dim_mult = 1.0f;
+        if (rewind_sec > 0.0) {
+            cur_time = std::max(0.0, cur_time - rewind_sec);
+        }
         save_now(false);
         pending_backlight_on = false;
         crt_anim = CrtAnim::PowerOff;
         crt_start = now;
-        std::printf("[Power] CRT collapse -> sleep\n");
+        std::printf("[Power] CRT collapse -> sleep (rewind=%.0fs)\n", rewind_sec);
     }
 
     void finish_sleep() {
@@ -622,7 +644,7 @@ int main(int argc, char** argv) {
     style.FrameRounding = 8.0f;
     style.GrabRounding = 6.0f;
     style.ScrollbarRounding = 8.0f;
-    style.ScrollbarSize = 18.0f;
+    style.ScrollbarSize = 8.0f;
     style.WindowPadding = ImVec2(14.0f, 12.0f);
     style.ItemSpacing = ImVec2(8.0f, 8.0f);
 
@@ -725,10 +747,10 @@ int main(int argc, char** argv) {
 
     bool prev_down = false;
     bool wake_tap_consumed = false;
-    bool drag_scrolling = false;
+    bool drag_active = false;
     float drag_start_y = 0.0f;
     float drag_last_y = 0.0f;
-    float touch_y = 0.0f;
+    float scroll_dy = 0.0f;  // consumed once per frame by active child list
 
     while (g_running) {
         now = SDL_GetTicks() / 1000.0f;
@@ -789,17 +811,17 @@ int main(int argc, char** argv) {
         }
 
         // 3. Evdev touch events (disabled during Sleep so wiping glass won't wake TV)
+        scroll_dy = 0.0f;
         if (touch.active()) {
             for (const auto& te : touch.drain()) {
                 if (app.mode == UIMode::Sleep || app.mode == UIMode::ShuttingDown) continue;
-                touch_y = te.y;
-                io.AddMousePosEvent(te.x, te.y);
 
                 if (!te.is_pos_only) {
                     if (te.down && !prev_down) {
                         drag_start_y = te.y;
                         drag_last_y = te.y;
-                        drag_scrolling = false;
+                        drag_active = false;
+                        io.AddMousePosEvent(te.x, te.y);
 
                         if (app.mode == UIMode::Hidden) {
                             app.mode = UIMode::HUD;
@@ -811,16 +833,28 @@ int main(int argc, char** argv) {
                             io.AddMouseButtonEvent(0, true);
                         }
                     } else if (!te.down && prev_down) {
-                        if (!wake_tap_consumed) {
+                        if (drag_active) {
+                            // Release off-screen so ImGui resets active button without clicking it
+                            io.AddMousePosEvent(-10000.0f, -10000.0f);
+                            io.AddMouseButtonEvent(0, false);
+                        } else if (!wake_tap_consumed) {
+                            io.AddMousePosEvent(te.x, te.y);
                             io.AddMouseButtonEvent(0, false);
                         }
                         wake_tap_consumed = false;
-                        drag_scrolling = false;
+                        drag_active = false;
                     }
                     prev_down = te.down;
                 } else if (prev_down) {
-                    if (std::fabs(te.y - drag_start_y) > 14.0f) {
-                        drag_scrolling = true;
+                    float dy = te.y - drag_last_y;
+                    drag_last_y = te.y;
+                    if (!drag_active && std::fabs(te.y - drag_start_y) > 12.0f) {
+                        drag_active = true;
+                    }
+                    if (drag_active) {
+                        scroll_dy += dy;
+                    } else {
+                        io.AddMousePosEvent(te.x, te.y);
                     }
                     if (app.mode == UIMode::HUD) app.reset_hud_timer(now);
                 }
@@ -868,6 +902,17 @@ int main(int argc, char** argv) {
         if (app.mode == UIMode::HUD && app.state.hud_timeout_sec > 0 &&
             !app.is_paused && now >= app.hud_hide_at) {
             app.mode = UIMode::Hidden;
+        }
+        // Nightstand Sleep Timer (gentle 15s fade out, then 15s rewind + CRT collapse)
+        app.sleep_dim_mult = 1.0f;
+        if (app.sleep_timer_end > 0.0f && app.mode != UIMode::Sleep &&
+            app.mode != UIMode::ShuttingDown) {
+            float rem = app.sleep_timer_end - now;
+            if (rem <= 0.0f) {
+                app.enter_sleep(now, 15.0);
+            } else if (rem < 15.0f) {
+                app.sleep_dim_mult = std::clamp(rem / 15.0f, 0.0f, 1.0f);
+            }
         }
 
         // 6. Render LIVE video to default framebuffer (native 480x640)
@@ -917,7 +962,8 @@ int main(int argc, char** argv) {
         }
 
         // 7. Software nightstand brightness dimming (0% dim at 1.0, up to 80% dim at 0.2)
-        const float dim_a = std::clamp(1.0f - app.state.brightness, 0.0f, 0.80f);
+        const float eff_bright = app.state.brightness * app.sleep_dim_mult;
+        const float dim_a = std::clamp(1.0f - eff_bright, 0.0f, 0.96f);
         if (dim_a > 0.01f) {
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -1063,7 +1109,7 @@ int main(int argc, char** argv) {
 
             // ---- MODE: HUD (flush to bottom edge, padded inside CRT curve) ----
             if (app.mode == UIMode::HUD) {
-                const float hud_h = 148.0f;
+                const float hud_h = 158.0f;
                 const float hud_y = UI_H - hud_h;
 
                 // Tap outside HUD dismisses it immediately
@@ -1073,7 +1119,7 @@ int main(int argc, char** argv) {
 
                 ImGui::SetNextWindowPos(ImVec2(0.0f, hud_y));
                 ImGui::SetNextWindowSize(ImVec2(static_cast<float>(UI_W), hud_h));
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(32.0f, 14.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(46.0f, 12.0f));
                 ImGui::Begin("##hud", nullptr,
                              ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                              ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
@@ -1100,7 +1146,7 @@ int main(int argc, char** argv) {
                 std::snprintf(t_str, sizeof(t_str), "%s / %s", t_cur, t_dur);
 
                 float t_w = ImGui::CalcTextSize(t_str).x;
-                float max_title_w = ImGui::GetContentRegionAvail().x - t_w - 14.0f;
+                float max_title_w = ImGui::GetContentRegionAvail().x - t_w - 24.0f;
                 ImGui::PushClipRect(
                     ImGui::GetCursorScreenPos(),
                     ImVec2(ImGui::GetCursorScreenPos().x + max_title_w,
@@ -1125,7 +1171,7 @@ int main(int argc, char** argv) {
                 }
 
                 // Controls row: <<15 | Pause/Play | 30>> | Ch- | Ch+ | Library | [Gear]
-                const float btn_h = 52.0f;
+                const float btn_h = 48.0f;
                 const float gap = 6.0f;
                 const float avail = ImGui::GetContentRegionAvail().x;
                 const float gear_w = 52.0f;
@@ -1188,7 +1234,7 @@ int main(int argc, char** argv) {
                 ImGui::PopStyleVar();
             }
 
-            // ---- MODE: LIBRARY (Show / Season / text-only Episodes w/ progress bars) ----
+            // ---- MODE: LIBRARY (Show / Season / Drag-scrollable text-only Episodes) ----
             else if (app.mode == UIMode::Library) {
                 ImGui::SetNextWindowPos(ImVec2(SAFE_X, SAFE_Y));
                 ImGui::SetNextWindowSize(ImVec2(UI_W - 2.0f * SAFE_X, UI_H - 2.0f * SAFE_Y));
@@ -1197,43 +1243,52 @@ int main(int argc, char** argv) {
                              ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                              ImGuiWindowFlags_NoScrollbar);
 
-                // Top Show switcher bar
                 if (!app.has_media()) {
                     ImGui::TextColored(COL_AMBER, "No videos found in /video");
                     ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 90.0f);
                     if (ImGui::Button("Rescan", ImVec2(90.0f, 40.0f))) app.lib.load(media_root);
                 } else {
-                    const float top_h = 44.0f;
+                    // Clean aligned header bar: [<] [>] Show Name     [X]
+                    const float top_h = 42.0f;
+                    const float row_y = ImGui::GetCursorPosY();
                     int n_shows = static_cast<int>(app.lib.shows.size());
-                    if (ImGui::Button("<", ImVec2(46.0f, top_h)) && n_shows > 1) {
+
+                    if (ImGui::Button("<", ImVec2(44.0f, top_h)) && n_shows > 1) {
                         app.browse_show = (app.browse_show - 1 + n_shows) % n_shows;
                         app.browse_season = 0;
                     }
-                    ImGui::SameLine();
-                    ImGui::PushStyleColor(ImGuiCol_Text, COL_AMBER_HI);
-                    const std::string& sname = app.lib.shows[app.browse_show].title;
-                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 9.0f);
-                    ImGui::TextUnformatted(sname.c_str());
-                    ImGui::PopStyleColor();
-                    ImGui::SameLine();
-                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 9.0f);
-                    float right_x = ImGui::GetWindowContentRegionMax().x;
-                    ImGui::SetCursorPosX(right_x - 102.0f);
-                    if (ImGui::Button(">", ImVec2(46.0f, top_h)) && n_shows > 1) {
+                    ImGui::SameLine(0.0f, 6.0f);
+                    ImGui::SetCursorPosY(row_y);
+                    if (ImGui::Button(">", ImVec2(44.0f, top_h)) && n_shows > 1) {
                         app.browse_show = (app.browse_show + 1) % n_shows;
                         app.browse_season = 0;
                     }
+                    ImGui::SameLine(0.0f, 12.0f);
+                    ImGui::SetCursorPosY(row_y + 9.0f);
+                    ImGui::PushStyleColor(ImGuiCol_Text, COL_AMBER_HI);
+                    const std::string& sname = app.lib.shows[app.browse_show].title;
+                    ImGui::TextUnformatted(sname.c_str());
+                    ImGui::PopStyleColor();
+
                     ImGui::SameLine();
-                    if (ImGui::Button("X", ImVec2(48.0f, top_h))) {
+                    ImGui::SetCursorPos(ImVec2(ImGui::GetWindowContentRegionMax().x - 46.0f, row_y));
+                    if (ImGui::Button("X", ImVec2(46.0f, top_h))) {
                         app.mode = UIMode::HUD;
                         app.reset_hud_timer(now);
                     }
 
+                    ImGui::SetCursorPosY(row_y + top_h + 6.0f);
                     ImGui::Separator();
 
                     const auto& show = app.lib.shows[app.browse_show];
-                    // Left column: Season pills
-                    ImGui::BeginChild("##seasons", ImVec2(92.0f, 0.0f), false);
+
+                    // Left column: Season pills (drag-scrollable directly on buttons)
+                    ImGui::BeginChild("##seasons", ImVec2(82.0f, 0.0f), false);
+                    if (drag_active && std::fabs(scroll_dy) > 0.0f &&
+                        ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows |
+                                               ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
+                        ImGui::SetScrollY(ImGui::GetScrollY() - scroll_dy);
+                    }
                     for (size_t j = 0; j < show.seasons.size(); ++j) {
                         bool active = (static_cast<int>(j) == app.browse_season);
                         if (active) {
@@ -1242,7 +1297,7 @@ int main(int argc, char** argv) {
                         }
                         char slbl[24];
                         std::snprintf(slbl, sizeof(slbl), "S %d", show.seasons[j].number);
-                        if (ImGui::Button(slbl, ImVec2(-1.0f, 48.0f))) {
+                        if (ImGui::Button(slbl, ImVec2(-1.0f, 46.0f))) {
                             app.browse_season = static_cast<int>(j);
                         }
                         if (active) ImGui::PopStyleColor(2);
@@ -1251,13 +1306,13 @@ int main(int argc, char** argv) {
 
                     ImGui::SameLine();
 
-                    // Right column: Drag-scrollable text-only Episodes w/ progress bars
+                    // Right column: Episodes w/ progress bars (drag-scrollable directly on rows)
                     ImGui::BeginChild("##episodes", ImVec2(0.0f, 0.0f), false);
-                    if (drag_scrolling && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
-                        float dy = touch_y - drag_last_y;
-                        ImGui::SetScrollY(ImGui::GetScrollY() - dy);
+                    if (drag_active && std::fabs(scroll_dy) > 0.0f &&
+                        ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows |
+                                               ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
+                        ImGui::SetScrollY(ImGui::GetScrollY() - scroll_dy);
                     }
-                    drag_last_y = touch_y;
 
                     const auto& season = show.seasons[app.browse_season];
                     for (size_t k = 0; k < season.episodes.size(); ++k) {
@@ -1285,14 +1340,13 @@ int main(int argc, char** argv) {
                         }
                         ImVec2 bp = ImGui::GetCursorScreenPos();
                         float row_w = ImGui::GetContentRegionAvail().x;
-                        const float row_h = 50.0f;
+                        const float row_h = 48.0f;
 
-                        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.03f, 0.45f));
+                        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.02f, 0.45f));
                         bool clicked = ImGui::Button(label, ImVec2(row_w, row_h));
                         ImGui::PopStyleVar();
                         if (is_cur) ImGui::PopStyleColor();
 
-                        // Subtle amber progress bar along bottom edge of episode row
                         if (frac > 0.02f || watched) {
                             ImDrawList* edl = ImGui::GetWindowDrawList();
                             float bar_y = bp.y + row_h - 4.0f;
@@ -1308,7 +1362,7 @@ int main(int argc, char** argv) {
                             ImGui::SetScrollHereY(0.35f);
                             app.scroll_to_active = false;
                         }
-                        if (clicked && !drag_scrolling) {
+                        if (clicked) {
                             double resume = (pit != app.state.ep_progress.end() && !watched)
                                                 ? pit->second.pos_sec
                                                 : 0.0;
@@ -1323,31 +1377,42 @@ int main(int argc, char** argv) {
                 ImGui::End();
             }
 
-            // ---- MODE: SETTINGS (Brightness, Auto-Hide, Debug, Sleep, Shutdown) ----
+           // ---- MODE: SETTINGS (Clock, Brightness, Auto-Hide, Sleep Timer, Toggles, Power) ----
             else if (app.mode == UIMode::Settings) {
-                const float sw = 460.0f;
-                const float sh = 406.0f;
+                const float sw = 468.0f;
+                const float sh = 416.0f;
                 ImGui::SetNextWindowPos(ImVec2((UI_W - sw) * 0.5f, (UI_H - sh) * 0.5f));
                 ImGui::SetNextWindowSize(ImVec2(sw, sh));
+                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 5.0f));
                 ImGui::Begin("##settings", nullptr,
                              ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                              ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                              ImGuiWindowFlags_NoScrollbar);
 
+                float row_y = ImGui::GetCursorPosY();
+                ImGui::SetCursorPosY(row_y + 5.0f);
                 ImGui::PushStyleColor(ImGuiCol_Text, COL_AMBER_HI);
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.0f);
                 ImGui::TextUnformatted("Settings");
                 ImGui::PopStyleColor();
-                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 48.0f);
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 6.0f);
-                if (ImGui::Button("X", ImVec2(48.0f, 38.0f))) {
+
+                char clk[16];
+                fmt_clock(clk, sizeof(clk));
+                if (clk[0] != '\0') {
+                    ImGui::SameLine(0.0f, 14.0f);
+                    ImGui::TextColored(ImVec4(0.65f, 0.68f, 0.76f, 1.0f), "%s", clk);
+                }
+
+                ImGui::SameLine();
+                ImGui::SetCursorPos(ImVec2(ImGui::GetWindowContentRegionMax().x - 44.0f, row_y));
+                if (ImGui::Button("X", ImVec2(44.0f, 34.0f))) {
                     app.confirm_shutdown = false;
                     app.mode = UIMode::HUD;
                     app.reset_hud_timer(now);
                 }
+                ImGui::SetCursorPosY(row_y + 38.0f);
                 ImGui::Separator();
 
-                // Brightness slider (nightstand dimming)
+                // Brightness slider
                 int br_pct = static_cast<int>(std::round(app.state.brightness * 100.0f));
                 ImGui::Text("Brightness: %d%%", br_pct);
                 ImGui::SetNextItemWidth(-1.0f);
@@ -1356,7 +1421,7 @@ int main(int argc, char** argv) {
                     app.state.save();
                 }
 
-                // HUD Auto-Hide timeout selector
+                // HUD Auto-Hide
                 ImGui::TextUnformatted("HUD Auto-Hide");
                 const int opts[] = {3, 5, 8, 0};
                 const char* olbl[] = {"3s", "5s", "8s", "Stay"};
@@ -1368,15 +1433,38 @@ int main(int argc, char** argv) {
                         ImGui::PushStyleColor(ImGuiCol_Button, COL_AMBER);
                         ImGui::PushStyleColor(ImGuiCol_Text, COL_DARK_TXT);
                     }
-                    if (ImGui::Button(olbl[i], ImVec2(ow, 40.0f))) {
+                    if (ImGui::Button(olbl[i], ImVec2(ow, 36.0f))) {
                         app.state.hud_timeout_sec = opts[i];
                         app.state.save();
                     }
                     if (sel) ImGui::PopStyleColor(2);
                 }
 
-                // Debug Overlay toggle (FPS / frame time / resolution)
-                if (ImGui::Checkbox("Show Debug Overlay (FPS / Res)", &app.state.debug_overlay)) {
+                // Nightstand Sleep Timer
+                if (app.sleep_timer_end > now) {
+                    int rem_s = static_cast<int>(app.sleep_timer_end - now);
+                    ImGui::Text("Sleep Timer: %02d:%02d", rem_s / 60, rem_s % 60);
+                } else {
+                    ImGui::TextUnformatted("Sleep Timer");
+                }
+                const int s_mins[] = {0, 15, 30, 60, 90};
+                const char* slbl[] = {"Off", "15m", "30m", "60m", "90m"};
+                float sw_btn = (ImGui::GetContentRegionAvail().x - 32.0f) / 5.0f;
+                for (int i = 0; i < 5; ++i) {
+                    if (i > 0) ImGui::SameLine();
+                    bool is_off_sel = (s_mins[i] == 0 && app.sleep_timer_end <= now);
+                    if (is_off_sel) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, COL_AMBER);
+                        ImGui::PushStyleColor(ImGuiCol_Text, COL_DARK_TXT);
+                    }
+                    if (ImGui::Button(slbl[i], ImVec2(sw_btn, 36.0f))) {
+                        app.sleep_timer_end = (s_mins[i] == 0) ? 0.0f : (now + s_mins[i] * 60.0f);
+                    }
+                    if (is_off_sel) ImGui::PopStyleColor(2);
+                }
+
+                // Toggles
+                if (ImGui::Checkbox("Debug Overlay (FPS / Res)", &app.state.debug_overlay)) {
                     app.state.save();
                 }
                 if (ImGui::Checkbox("CRT Scanlines", &app.state.scanlines)) {
@@ -1387,43 +1475,41 @@ int main(int argc, char** argv) {
                     app.state.save();
                 }
 
-                ImGui::Spacing();
                 ImGui::Separator();
 
-                // Action buttons row 1: Rescan / Sleep
                 float hw = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
-                if (ImGui::Button("Rescan Library", ImVec2(hw, 46.0f))) {
+                if (ImGui::Button("Rescan Library", ImVec2(hw, 40.0f))) {
                     app.save_now(false);
                     app.lib.load(media_root);
                     app.restore_last();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("Sleep (Screen Off)", ImVec2(hw, 46.0f))) {
+                if (ImGui::Button("Sleep (Screen Off)", ImVec2(hw, 40.0f))) {
                     app.enter_sleep(now);
                 }
 
-                // Action buttons row 2: 2-step Safe Shutdown / Exit
                 if (!app.confirm_shutdown) {
-                    if (ImGui::Button("Shut Down TV", ImVec2(hw, 46.0f))) {
+                    if (ImGui::Button("Shut Down TV", ImVec2(hw, 40.0f))) {
                         app.confirm_shutdown = true;
                     }
                     ImGui::SameLine();
-                    if (ImGui::Button("Exit App", ImVec2(hw, 46.0f))) {
+                    if (ImGui::Button("Exit App", ImVec2(hw, 40.0f))) {
                         g_running = false;
                     }
                 } else {
                     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.20f, 0.18f, 1.0f));
-                    if (ImGui::Button("Confirm Power Off", ImVec2(hw, 46.0f))) {
+                    if (ImGui::Button("Confirm Power Off", ImVec2(hw, 40.0f))) {
                         app.trigger_shutdown(now);
                     }
                     ImGui::PopStyleColor();
                     ImGui::SameLine();
-                    if (ImGui::Button("Cancel", ImVec2(hw, 46.0f))) {
+                    if (ImGui::Button("Cancel", ImVec2(hw, 40.0f))) {
                         app.confirm_shutdown = false;
                     }
                 }
 
                 ImGui::End();
+                ImGui::PopStyleVar();
             }
 
             // ---- MODE: SHUTTING DOWN ----
