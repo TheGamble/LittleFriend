@@ -245,15 +245,15 @@ static GLuint create_polish_program(GLint& out_pos, GLint& out_uv,
         precision mediump float;
         #endif
         varying vec2 vLand;
-        uniform float uScanlines;  // 0.0 = off, ~0.09 = subtle strength
+        uniform float uScanlines;  // 0.0 = off, ~0.22 = visible strength
         uniform float uVignette;   // 0.0 = off, ~0.42 = soft bezel blend
 
         void main() {
             vec2 uv = vLand * 0.5 + 0.5;
 
-            // sin()-free 240p-style scanline wave (2px period on 480p height)
-            float line = abs(fract(uv.y * 240.0) - 0.5) * 2.0;
-            float scan = smoothstep(0.35, 0.95, line) * uScanlines;
+            // Coarser 120-line CRT raster (visible on a 2.8" 285 PPI panel)
+            float line = abs(fract(uv.y * 120.0) - 0.5) * 2.0;
+            float scan = smoothstep(0.45, 0.90, line) * uScanlines;
 
             // Soft oval corner darkening (no pow() for VideoCore IV safety)
             vec2 d = vLand * vec2(0.95, 1.02);
@@ -345,17 +345,25 @@ struct App {
     bool confirm_shutdown = false;
     bool do_poweroff_on_exit = false;
     float shutdown_at = 0.0f;
+
+    // CRT collapse / warm-up animation state
     CrtAnim crt_anim = CrtAnim::None;
     float crt_start = 0.0f;
     bool pending_backlight_on = false;
+
+    // Channel flip static burst & Trinitron stamp state
     bool static_active = false;
     float static_start = 0.0f;
     float ch_stamp_until = 0.0f;
     float ch_stamp_start = 0.0f;
+
+    // Wake resume pill state
     bool pending_resume_pill = false;
     float resume_pill_until = 0.0f;
+
+    // Nightstand sleep timer state
     float sleep_timer_end = 0.0f;   // 0.0f = off
-    float sleep_dim_mult = 1.0f;    // fades 1.0 -> 0.0 over final 15s of sleep timer
+    float sleep_dim_mult = 1.0f;    // fades 1.0 -> 0.0 over final 15s
 
     double cur_time = 0.0;
     double duration = 0.0;
@@ -374,6 +382,11 @@ struct App {
         return &se.episodes[cur_ep];
     }
 
+    void apply_zoom() {
+        double ps = state.fill_4x3 ? 1.0 : 0.0;
+        mpv_set_property(mpv, "panscan", MPV_FORMAT_DOUBLE, &ps);
+    }
+
     void save_now(bool mark_watched = false) {
         if (const Episode* ep = current_ep()) {
             state.update_episode(ep->show_key, ep->rel_path, cur_time, duration, mark_watched);
@@ -381,7 +394,7 @@ struct App {
         state.save();
     }
 
-void play_index(int sh_idx, int se_idx, int ep_idx,
+    void play_index(int sh_idx, int se_idx, int ep_idx,
                     double start_sec = 0.0, bool start_paused = false) {
         if (!has_media()) return;
         sh_idx = std::clamp(sh_idx, 0, static_cast<int>(lib.shows.size()) - 1);
@@ -401,7 +414,7 @@ void play_index(int sh_idx, int se_idx, int ep_idx,
         duration = ep.duration_sec;
         is_paused = start_paused ? 1 : 0;
 
-        // Set pause state BEFORE loadfile so booting in OFF position makes zero sound
+        // Set pause state BEFORE loadfile so cold boot / OFF switch makes zero sound
         mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &is_paused);
 
         if (start_sec > 1.0) {
@@ -946,7 +959,7 @@ int main(int argc, char** argv) {
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glUseProgram(polish_prog);
-            glUniform1f(pol_scan, app.state.scanlines ? 0.09f : 0.0f);
+            glUniform1f(pol_scan, app.state.scanlines ? 0.22f : 0.0f);
             glUniform1f(pol_vig, app.state.vignette ? 0.42f : 0.0f);
 
             glBindBuffer(GL_ARRAY_BUFFER, quad_vbo);
@@ -1464,7 +1477,12 @@ int main(int argc, char** argv) {
                 }
 
                 // Toggles
-                if (ImGui::Checkbox("Debug Overlay (FPS / Res)", &app.state.debug_overlay)) {
+                if (ImGui::Checkbox("Debug (FPS / Res)", &app.state.debug_overlay)) {
+                 app.state.save();
+                }
+                ImGui::SameLine(0.0f, 18.0f);
+                if (ImGui::Checkbox("Fill 4:3 (Zoom)", &app.state.fill_4x3)) {
+                    app.apply_zoom();
                     app.state.save();
                 }
                 if (ImGui::Checkbox("CRT Scanlines", &app.state.scanlines)) {
