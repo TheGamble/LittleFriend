@@ -109,7 +109,64 @@ static GLuint create_dim_program(GLint& out_pos, GLint& out_alpha) {
     out_alpha = glGetUniformLocation(prog, "uAlpha");
     return prog;
 }
+enum class CrtAnim { None, PowerOff, PowerOn };
 
+static GLuint create_crt_program(GLint& out_pos, GLint& out_uv, GLint& out_sx,
+                                 GLint& out_sy, GLint& out_glow, GLint& out_mask) {
+    static const char* VS = R"(
+        attribute vec2 aPos;
+        attribute vec2 aUV;
+        varying vec2 vLand;
+        void main() {
+            // aUV is already mapped to upright landscape [0..1] via quad_vbo
+            vLand = aUV * 2.0 - 1.0;
+            gl_Position = vec4(aPos, 0.0, 1.0);
+        }
+    )";
+    static const char* FS = R"(
+        precision mediump float;
+        varying vec2 vLand;
+        uniform float uScaleX;
+        uniform float uScaleY;
+        uniform float uGlow;
+        uniform float uMaskAlpha;
+        void main() {
+            vec2 d = abs(vLand);
+            float mx = smoothstep(uScaleX - 0.012, uScaleX + 0.016, d.x);
+            float my = smoothstep(uScaleY - 0.012, uScaleY + 0.016, d.y);
+            float outside = max(mx, my);
+
+            // Avoid pow(0.0, ...) (undefined in GLSL ES 1.00 on VideoCore IV)
+            float nx = d.x / max(uScaleX, 0.012);
+            float ny = d.y / max(uScaleY, 0.012);
+            float nx2 = nx * nx;
+            float ny2 = ny * ny;
+            float bx = exp(-nx2 * nx2);
+            float by = exp(-ny2 * 1.8);
+            float halo = exp(-(ny2 * 0.35 + nx2 * 0.55));
+            float beam = clamp(bx * by + halo * 0.38, 0.0, 1.0) * uGlow;
+
+            vec3 col = mix(vec3(0.0), vec3(0.90, 0.96, 1.0), beam);
+            float alpha = clamp(max(outside * uMaskAlpha, beam), 0.0, 1.0);
+            gl_FragColor = vec4(col, alpha);
+        }
+    )";
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, VS);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, FS);
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    out_pos = glGetAttribLocation(prog, "aPos");
+    out_uv = glGetAttribLocation(prog, "aUV");
+    out_sx = glGetUniformLocation(prog, "uScaleX");
+    out_sy = glGetUniformLocation(prog, "uScaleY");
+    out_glow = glGetUniformLocation(prog, "uGlow");
+    out_mask = glGetUniformLocation(prog, "uMaskAlpha");
+    return prog;
+}
 static void fmt_time(double sec, char* buf, size_t len) {
     if (sec < 0) sec = 0;
     int s = static_cast<int>(sec);
@@ -162,6 +219,9 @@ struct App {
     bool confirm_shutdown = false;
     bool do_poweroff_on_exit = false;
     float shutdown_at = 0.0f;
+    CrtAnim crt_anim = CrtAnim::None;
+    float crt_start = 0.0f;
+    bool pending_backlight_on = false;
 
     double cur_time = 0.0;
     double duration = 0.0;
@@ -280,35 +340,44 @@ void play_index(int sh_idx, int se_idx, int ep_idx,
         }
     }
 
-    void enter_sleep() {
-        if (mode == UIMode::Sleep || mode == UIMode::ShuttingDown) return;
+    void enter_sleep(float now) {
+        if (mode == UIMode::Sleep || mode == UIMode::ShuttingDown ||
+            crt_anim == CrtAnim::PowerOff) return;
         save_now(false);
+        pending_backlight_on = false;
+        crt_anim = CrtAnim::PowerOff;
+        crt_start = now;
+        std::printf("[Power] CRT collapse -> sleep\n");
+    }
+
+    void finish_sleep() {
         int p = 1;
         mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &p);
         is_paused = 1;
-        pre_sleep_mode = mode;
+        crt_anim = CrtAnim::None;
         mode = UIMode::Sleep;
         Backlight::set_on(false, is_pi);
         std::printf("[Power] Sleep ON\n");
     }
 
     void wake_from_sleep(float now) {
-        if (mode != UIMode::Sleep) return;
-        Backlight::set_on(true, is_pi);
+        if (mode != UIMode::Sleep && crt_anim != CrtAnim::PowerOff) return;
+        mode = UIMode::Hidden;
         int p = 0;
         mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &p);
         is_paused = 0;
-        mode = UIMode::HUD;
-        reset_hud_timer(now);
-        std::printf("[Power] Wake UP\n");
+        crt_anim = CrtAnim::PowerOn;
+        crt_start = now;
+        pending_backlight_on = true;  // Wait until 1 black frame is swapped before GPIO 18 ON
+        std::printf("[Power] CRT warm-up -> wake\n");
     }
 
     void trigger_shutdown(float now) {
         save_now(false);
-        int p = 1;
-        mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &p);
+        crt_anim = CrtAnim::PowerOff;
+        crt_start = now;
         mode = UIMode::ShuttingDown;
-        shutdown_at = now + 1.2f;
+        shutdown_at = now + 0.35f;
         do_poweroff_on_exit = is_pi;
         std::printf("[Power] Safe shutdown initiated\n");
     }
@@ -389,6 +458,8 @@ int main(int argc, char** argv) {
     GLuint blit_prog = create_blit_program(loc_pos, loc_uv, loc_tex);
     GLint dim_pos = -1, dim_alpha = -1;
     GLuint dim_prog = create_dim_program(dim_pos, dim_alpha);
+    GLint crt_pos = -1, crt_uv = -1, crt_sx = -1, crt_sy = -1, crt_glow = -1, crt_mask = -1;
+    GLuint crt_prog = create_crt_program(crt_pos, crt_uv, crt_sx, crt_sy, crt_glow, crt_mask);
 
     static const GLfloat QUAD_UPRIGHT[16] = {
         -1.0f, -1.0f, 0.0f, 0.0f,
@@ -499,6 +570,15 @@ int main(int argc, char** argv) {
     const bool boot_off = button.active() && !button.is_on.load();
     Backlight::set_on(!boot_off, app.is_pi);
     app.restore_last(boot_off);
+    if (boot_off) {
+        Backlight::set_on(false, app.is_pi);
+        app.mode = UIMode::Sleep;
+    } else {
+        app.mode = app.has_media() ? UIMode::Hidden : UIMode::Library;
+        app.crt_anim = CrtAnim::PowerOn;
+        app.crt_start = now;
+        app.pending_backlight_on = true;
+    }
     app.mode = boot_off ? UIMode::Sleep : (app.has_media() ? UIMode::Hidden : UIMode::Library);
 
     // If no media exists, open Settings/empty state so user sees feedback
@@ -701,7 +781,9 @@ int main(int argc, char** argv) {
         }
 
         // 8. Render UI into upright 640x480 FBO when any UI layer is visible
-        const bool draw_ui = (app.mode != UIMode::Hidden) || app.state.debug_overlay;
+        const bool draw_ui =
+            (app.crt_anim == CrtAnim::None) &&
+            ((app.mode != UIMode::Hidden) || app.state.debug_overlay);
         if (draw_ui) {
             glBindFramebuffer(GL_FRAMEBUFFER, ui_fbo);
             glViewport(0, 0, UI_W, UI_H);
@@ -1142,6 +1224,119 @@ int main(int argc, char** argv) {
             ui_was_hidden = true;
         }
 
+        // 9. CRT collapse / warm-up shader pass
+        if (app.crt_anim != CrtAnim::None) {
+            float sx = 1.0f, sy = 1.0f, glow = 0.0f, mask = 1.0f;
+            bool finished = false;
+
+            if (app.crt_anim == CrtAnim::PowerOff) {
+                float p = std::clamp((now - app.crt_start) / 0.30f, 0.0f, 1.0f);
+                if (p < 0.50f) {
+                    // Vertical squash into glowing horizontal line
+                    float k = p / 0.50f;
+                    float inv = 1.0f - k;
+                    sx = 1.0f;
+                    sy = 0.018f + (1.0f - 0.018f) * (inv * inv);
+                    glow = k * 0.95f;
+                    mask = 1.0f;
+                } else if (p < 0.85f) {
+                    // Horizontal pinch into center dot
+                    float k = (p - 0.50f) / 0.35f;
+                    float inv = 1.0f - k;
+                    sx = 0.024f + (1.0f - 0.024f) * (inv * inv);
+                    sy = 0.018f - 0.004f * k;
+                    glow = 0.95f + 0.05f * k;
+                    mask = 1.0f;
+                } else {
+                    // Dot fades out
+                    float k = (p - 0.85f) / 0.15f;
+                    sx = 0.024f * (1.0f - k * 0.6f);
+                    sy = 0.014f * (1.0f - k * 0.4f);
+                    glow = 1.0f - k;
+                    mask = 1.0f;
+                }
+                if (p >= 1.0f) finished = true;
+            } else {  // PowerOn
+                if (app.pending_backlight_on) {
+                    // Swap one pure black frame BEFORE lighting the LCD
+                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                    glViewport(0, 0, fb_w, fb_h);
+                    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    SDL_GL_SwapWindow(window);
+                    Backlight::set_on(true, app.is_pi);
+                    app.pending_backlight_on = false;
+                    app.crt_start = SDL_GetTicks() / 1000.0f;
+                    now = app.crt_start;
+                }
+
+                float p = std::clamp((now - app.crt_start) / 0.38f, 0.0f, 1.0f);
+                if (p < 0.24f) {
+                    // Center dot wakes up
+                    float k = p / 0.24f;
+                    sx = 0.026f;
+                    sy = 0.016f;
+                    glow = 0.12f + 0.83f * k;
+                    mask = 1.0f;
+                } else if (p < 0.50f) {
+                    // Dot expands into horizontal line
+                    float k = (p - 0.24f) / 0.26f;
+                    float ease = 1.0f - (1.0f - k) * (1.0f - k);
+                    sx = 0.026f + (1.0f - 0.026f) * ease;
+                    sy = 0.016f + 0.008f * ease;
+                    glow = 0.95f;
+                    mask = 1.0f;
+                } else {
+                    // Line opens vertically into live video
+                    float k = (p - 0.50f) / 0.50f;
+                    float ease = 1.0f - (1.0f - k) * (1.0f - k);
+                    sx = 1.0f;
+                    sy = 0.024f + (1.0f - 0.024f) * ease;
+                    glow = 0.95f * (1.0f - k);
+                    mask = 1.0f - ease;
+                }
+                if (p >= 1.0f) finished = true;
+            }
+
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(0, 0, fb_w, fb_h);
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_CULL_FACE);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+            glUseProgram(crt_prog);
+            glUniform1f(crt_sx, sx);
+            glUniform1f(crt_sy, sy);
+            glUniform1f(crt_glow, glow);
+            glUniform1f(crt_mask, mask);
+
+            glBindBuffer(GL_ARRAY_BUFFER, quad_vbo);
+            glEnableVertexAttribArray(static_cast<GLuint>(crt_pos));
+            glEnableVertexAttribArray(static_cast<GLuint>(crt_uv));
+            glVertexAttribPointer(static_cast<GLuint>(crt_pos), 2, GL_FLOAT, GL_FALSE,
+                                  4 * sizeof(GLfloat), reinterpret_cast<void*>(0));
+            glVertexAttribPointer(static_cast<GLuint>(crt_uv), 2, GL_FLOAT, GL_FALSE,
+                                  4 * sizeof(GLfloat), reinterpret_cast<void*>(2 * sizeof(GLfloat)));
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDisableVertexAttribArray(static_cast<GLuint>(crt_pos));
+            glDisableVertexAttribArray(static_cast<GLuint>(crt_uv));
+
+            if (finished) {
+                if (app.crt_anim == CrtAnim::PowerOff) {
+                    if (app.mode == UIMode::ShuttingDown) {
+                        app.crt_anim = CrtAnim::None;
+                        Backlight::set_on(false, app.is_pi);
+                    } else {
+                        app.finish_sleep();
+                    }
+                } else {
+                    app.crt_anim = CrtAnim::None;
+                }
+            }
+        }
+
         SDL_GL_SwapWindow(window);
     }
 
@@ -1161,6 +1356,7 @@ int main(int argc, char** argv) {
     glDeleteBuffers(1, &quad_vbo);
     glDeleteProgram(blit_prog);
     glDeleteProgram(dim_prog);
+    glDeleteProgram(crt_prog);
     glDeleteFramebuffers(1, &ui_fbo);
     glDeleteTextures(1, &ui_tex);
 
