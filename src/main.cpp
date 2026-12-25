@@ -354,6 +354,9 @@ struct App {
     // Channel flip static burst & Trinitron stamp state
     bool static_active = false;
     float static_start = 0.0f;
+    bool static_file_loaded = false;
+    bool static_frame_ready = false;
+    float static_fade_start = -1.0f;
     float ch_stamp_until = 0.0f;
     float ch_stamp_start = 0.0f;
 
@@ -459,6 +462,9 @@ struct App {
 
         static_active = true;
         static_start = now;
+        static_file_loaded = false;
+        static_frame_ready = false;
+        static_fade_start = -1.0f;
         ch_stamp_start = now;
         ch_stamp_until = now + 2.6f;
 
@@ -894,6 +900,14 @@ int main(int argc, char** argv) {
                     std::printf("[Play] EOF reached, advancing.\n");
                     app.advance_episode(true);
                 }
+            } else if (ev->event_id == MPV_EVENT_FILE_LOADED) {
+                if (app.static_active) {
+                    app.static_file_loaded = true;
+                }
+            } else if (ev->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+                if (app.static_active && app.static_file_loaded) {
+                    app.static_frame_ready = true;
+                }
             }
         }
 
@@ -939,18 +953,23 @@ int main(int argc, char** argv) {
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
 
+        const bool block_old_frame =
+            app.static_active && !app.static_frame_ready &&
+            (now - app.static_start) < 1.50f;
         if (app.has_media()) {
             if (g_mpv_wakeup.exchange(false)) {
                 mpv_render_context_update(app.mpv_gl);
             }
-            mpv_opengl_fbo mpfbo{0, fb_w, fb_h, 0};
-            int flip_y = 1;
-            mpv_render_param rparams[] = {
-                {MPV_RENDER_PARAM_OPENGL_FBO, &mpfbo},
-                {MPV_RENDER_PARAM_FLIP_Y, &flip_y},
-                {MPV_RENDER_PARAM_INVALID, nullptr},
-            };
-            mpv_render_context_render(app.mpv_gl, rparams);
+            if (!block_old_frame) {
+                mpv_opengl_fbo mpfbo{0, fb_w, fb_h, 0};
+                int flip_y = 1;
+                mpv_render_param rparams[] = {
+                    {MPV_RENDER_PARAM_OPENGL_FBO, &mpfbo},
+                    {MPV_RENDER_PARAM_FLIP_Y, &flip_y},
+                    {MPV_RENDER_PARAM_INVALID, nullptr},
+                };
+                mpv_render_context_render(app.mpv_gl, rparams);
+            }
         }
 
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -995,15 +1014,33 @@ int main(int argc, char** argv) {
             glDisableVertexAttribArray(static_cast<GLuint>(dim_pos));
         }
 
-        // 7b. Channel-change procedural CRT static burst (0.24s)
+        // 7b. Channel-change procedural CRT static (held until Channel 2 is ready)
         if (app.static_active && app.crt_anim == CrtAnim::None) {
-            constexpr float kStaticDur = 0.24f;
-            float p = (now - app.static_start) / kStaticDur;
-            if (p >= 1.0f) {
-                app.static_active = false;
-            } else {
-                // Full snow while loadfile seeks, brisk fade out over final 35%
-                float intensity = (p < 0.65f) ? 1.0f : (1.0f - (p - 0.65f) / 0.35f);
+            constexpr float kMinStaticSec = 0.22f;
+            constexpr float kFadeOutSec = 0.12f;
+            constexpr float kMaxWaitSec = 1.50f;
+
+            bool timed_out = (now - app.static_start) >= kMaxWaitSec;
+            if (app.static_fade_start < 0.0f) {
+                if ((app.static_frame_ready || timed_out) &&
+                    (now - app.static_start) >= kMinStaticSec) {
+                    app.static_fade_start = now;
+                    app.ch_stamp_until = now + 2.4f;  // Full stamp duration from reveal
+                }
+            }
+
+            float intensity = 1.0f;
+            if (app.static_fade_start >= 0.0f) {
+                float fp = (now - app.static_fade_start) / kFadeOutSec;
+                if (fp >= 1.0f) {
+                    app.static_active = false;
+                    intensity = 0.0f;
+                } else {
+                    intensity = 1.0f - fp;
+                }
+            }
+
+            if (app.static_active && intensity > 0.0f) {
                 glEnable(GL_BLEND);
                 glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                 glUseProgram(static_prog);
