@@ -167,6 +167,65 @@ static GLuint create_crt_program(GLint& out_pos, GLint& out_uv, GLint& out_sx,
     out_mask = glGetUniformLocation(prog, "uMaskAlpha");
     return prog;
 }
+
+static GLuint create_static_program(GLint& out_pos, GLint& out_uv,
+                                    GLint& out_time, GLint& out_intensity) {
+    static const char* VS = R"(
+        attribute vec2 aPos;
+        attribute vec2 aUV;
+        varying vec2 vLand;
+        void main() {
+            vLand = aUV * 2.0 - 1.0;
+            gl_Position = vec4(aPos, 0.0, 1.0);
+        }
+    )";
+    static const char* FS = R"(
+        precision mediump float;
+        varying vec2 vLand;
+        uniform float uTime;       // wrapped 0..10 to preserve mediump precision
+        uniform float uIntensity;  // 0..1 fade envelope
+
+        // sin()-free hash: avoids precision striping on VideoCore IV mediump
+        float hash(vec2 p) {
+            p = fract(p * vec2(0.1031, 0.1030));
+            p += dot(p, p.yx + 33.33);
+            return fract((p.x + p.y) * p.x);
+        }
+
+        void main() {
+            vec2 uv = vLand * 0.5 + 0.5;
+            // Chunky analog CRT grain cells
+            vec2 cell = floor(uv * vec2(160.0, 120.0));
+            float n = hash(cell + vec2(uTime * 17.3, uTime * 31.7));
+
+            // Subtle horizontal line tearing + faint rolling dark sync bar
+            float lineNoise = hash(vec2(floor(uv.y * 90.0), uTime * 23.0));
+            float syncY = fract(uTime * 2.2);
+            float syncBar = smoothstep(0.08, 0.0, abs(uv.y - syncY));
+
+            float snow = mix(n, lineNoise, 0.25) * (1.0 - syncBar * 0.65);
+            // Slight cool CRT tube tint + raised floor so snow looks lively
+            float luma = 0.08 + snow * 0.88;
+            vec3 col = vec3(luma * 0.90, luma * 0.94, luma);
+
+            gl_FragColor = vec4(col, uIntensity);
+        }
+    )";
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, VS);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, FS);
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    out_pos = glGetAttribLocation(prog, "aPos");
+    out_uv = glGetAttribLocation(prog, "aUV");
+    out_time = glGetUniformLocation(prog, "uTime");
+    out_intensity = glGetUniformLocation(prog, "uIntensity");
+    return prog;
+}
+
 static void fmt_time(double sec, char* buf, size_t len) {
     if (sec < 0) sec = 0;
     int s = static_cast<int>(sec);
@@ -222,6 +281,10 @@ struct App {
     CrtAnim crt_anim = CrtAnim::None;
     float crt_start = 0.0f;
     bool pending_backlight_on = false;
+    bool static_active = false;
+    float static_start = 0.0f;
+    float ch_stamp_until = 0.0f;
+    float ch_stamp_start = 0.0f;
 
     double cur_time = 0.0;
     double duration = 0.0;
@@ -302,11 +365,17 @@ void play_index(int sh_idx, int se_idx, int ep_idx,
         play_index(sh_i, 0, 0, 0.0, start_paused);
     }
 
-    void switch_channel(int dir) {
+    void switch_channel(int dir, float now) {
         if (lib.shows.size() <= 1) return;
         save_now(false);
         int n = static_cast<int>(lib.shows.size());
         int next_sh = (cur_show + dir + n) % n;
+
+        static_active = true;
+        static_start = now;
+        ch_stamp_start = now;
+        ch_stamp_until = now + 2.6f;
+
         auto it = state.show_resume.find(lib.shows[next_sh].key);
         if (it != state.show_resume.end()) {
             int s = 0, se = 0, e = 0;
@@ -363,12 +432,13 @@ void play_index(int sh_idx, int se_idx, int ep_idx,
     void wake_from_sleep(float now) {
         if (mode != UIMode::Sleep && crt_anim != CrtAnim::PowerOff) return;
         mode = UIMode::Hidden;
-        int p = 0;
+        // Keep mpv paused through the warm-up; unpause when PowerOn finishes
+        int p = 1;
         mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &p);
-        is_paused = 0;
+        is_paused = 1;
         crt_anim = CrtAnim::PowerOn;
         crt_start = now;
-        pending_backlight_on = true;  // Wait until 1 black frame is swapped before GPIO 18 ON
+        pending_backlight_on = true;
         std::printf("[Power] CRT warm-up -> wake\n");
     }
 
@@ -460,6 +530,8 @@ int main(int argc, char** argv) {
     GLuint dim_prog = create_dim_program(dim_pos, dim_alpha);
     GLint crt_pos = -1, crt_uv = -1, crt_sx = -1, crt_sy = -1, crt_glow = -1, crt_mask = -1;
     GLuint crt_prog = create_crt_program(crt_pos, crt_uv, crt_sx, crt_sy, crt_glow, crt_mask);
+    GLint st_pos = -1, st_uv = -1, st_time = -1, st_int = -1;
+    GLuint static_prog = create_static_program(st_pos, st_uv, st_time, st_int);
 
     static const GLfloat QUAD_UPRIGHT[16] = {
         -1.0f, -1.0f, 0.0f, 0.0f,
@@ -569,7 +641,8 @@ int main(int argc, char** argv) {
     float now = SDL_GetTicks() / 1000.0f;
     const bool boot_off = button.active() && !button.is_on.load();
     Backlight::set_on(!boot_off, app.is_pi);
-    app.restore_last(boot_off);
+    // Always start paused so cold-boot warm-up finishes before playback kicks in
+    app.restore_last(true);
     if (boot_off) {
         Backlight::set_on(false, app.is_pi);
         app.mode = UIMode::Sleep;
@@ -612,7 +685,7 @@ int main(int argc, char** argv) {
                 if (button.is_on.load()) {
                     app.wake_from_sleep(now);
                 } else {
-                    app.enter_sleep();
+                    app.enter_sleep(now);
                 }
             }
         }
@@ -638,7 +711,7 @@ int main(int argc, char** argv) {
                     }
                 } else if (sev.key.keysym.sym == SDLK_SPACE) {
                     if (app.mode == UIMode::Sleep) app.wake_from_sleep(now);
-                    else app.enter_sleep();
+                    else app.enter_sleep(now);
                 } else if (sev.key.keysym.sym == SDLK_p) {
                     const char* cmd[] = {"cycle", "pause", nullptr};
                     mpv_command_async(app.mpv, 0, cmd);
@@ -780,10 +853,39 @@ int main(int argc, char** argv) {
             glDisableVertexAttribArray(static_cast<GLuint>(dim_pos));
         }
 
+        // 7b. Channel-change procedural CRT static burst (0.24s)
+        if (app.static_active && app.crt_anim == CrtAnim::None) {
+            constexpr float kStaticDur = 0.24f;
+            float p = (now - app.static_start) / kStaticDur;
+            if (p >= 1.0f) {
+                app.static_active = false;
+            } else {
+                // Full snow while loadfile seeks, brisk fade out over final 35%
+                float intensity = (p < 0.65f) ? 1.0f : (1.0f - (p - 0.65f) / 0.35f);
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glUseProgram(static_prog);
+                glUniform1f(st_time, std::fmod(now, 10.0f));
+                glUniform1f(st_int, intensity);
+
+                glBindBuffer(GL_ARRAY_BUFFER, quad_vbo);
+                glEnableVertexAttribArray(static_cast<GLuint>(st_pos));
+                glEnableVertexAttribArray(static_cast<GLuint>(st_uv));
+                glVertexAttribPointer(static_cast<GLuint>(st_pos), 2, GL_FLOAT, GL_FALSE,
+                                      4 * sizeof(GLfloat), reinterpret_cast<void*>(0));
+                glVertexAttribPointer(static_cast<GLuint>(st_uv), 2, GL_FLOAT, GL_FALSE,
+                                      4 * sizeof(GLfloat), reinterpret_cast<void*>(2 * sizeof(GLfloat)));
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                glDisableVertexAttribArray(static_cast<GLuint>(st_pos));
+                glDisableVertexAttribArray(static_cast<GLuint>(st_uv));
+            }
+        }
+
         // 8. Render UI into upright 640x480 FBO when any UI layer is visible
+        const bool show_ch_stamp = (app.has_media() && now < app.ch_stamp_until);
         const bool draw_ui =
             (app.crt_anim == CrtAnim::None) &&
-            ((app.mode != UIMode::Hidden) || app.state.debug_overlay);
+            ((app.mode != UIMode::Hidden) || app.state.debug_overlay || show_ch_stamp);
         if (draw_ui) {
             glBindFramebuffer(GL_FRAMEBUFFER, ui_fbo);
             glViewport(0, 0, UI_W, UI_H);
@@ -819,6 +921,37 @@ int main(int argc, char** argv) {
                 ImGui::End();
                 ImGui::PopStyleColor();
                 ImGui::PopStyleVar();
+            }
+
+            // ---- Trinitron-style Channel Stamp (top-center safe arch) ----
+            if (show_ch_stamp) {
+                float rem = app.ch_stamp_until - now;
+                float alpha = (rem < 0.5f) ? std::clamp(rem / 0.5f, 0.0f, 1.0f) : 1.0f;
+
+                char ch_num[16];
+                std::snprintf(ch_num, sizeof(ch_num), "CH %02d", app.cur_show + 1);
+                const std::string& ch_name = app.lib.shows[app.cur_show].title;
+
+                float num_w = ImGui::CalcTextSize(ch_num).x;
+                float name_w = ImGui::CalcTextSize(ch_name.c_str()).x;
+                float pill_w = num_w + name_w + 40.0f;
+                float pill_y = app.state.debug_overlay ? 52.0f : 22.0f;
+
+                ImGui::SetNextWindowPos(ImVec2((UI_W - pill_w) * 0.5f, pill_y));
+                ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 8.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
+                ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.04f, 0.05f, 0.07f, 0.78f));
+                ImGui::Begin("##chstamp", nullptr,
+                             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                             ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs);
+                ImGui::TextColored(ImVec4(0.28f, 0.92f, 0.46f, 1.0f), "%s", ch_num);
+                ImGui::SameLine(0.0f, 12.0f);
+                ImGui::TextColored(ImVec4(0.92f, 0.94f, 0.96f, 1.0f), "%s", ch_name.c_str());
+                ImGui::End();
+                ImGui::PopStyleColor();
+                ImGui::PopStyleVar(3);
             }
 
             // ---- MODE: HUD (flush to bottom edge, padded inside CRT curve) ----
@@ -919,12 +1052,12 @@ int main(int argc, char** argv) {
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Ch -", ImVec2(ch_w, btn_h))) {
-                    app.switch_channel(-1);
+                    app.switch_channel(-1, now);
                     app.reset_hud_timer(now);
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Ch +", ImVec2(ch_w, btn_h))) {
-                    app.switch_channel(1);
+                    app.switch_channel(1, now);
                     app.reset_hud_timer(now);
                 }
                 ImGui::SameLine();
@@ -1152,7 +1285,7 @@ int main(int argc, char** argv) {
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Sleep (Screen Off)", ImVec2(hw, 46.0f))) {
-                    app.enter_sleep();
+                    app.enter_sleep(now);
                 }
 
                 // Action buttons row 2: 2-step Safe Shutdown / Exit
@@ -1333,6 +1466,11 @@ int main(int argc, char** argv) {
                     }
                 } else {
                     app.crt_anim = CrtAnim::None;
+                    if (app.has_media()) {
+                        int p = 0;
+                        mpv_set_property(app.mpv, "pause", MPV_FORMAT_FLAG, &p);
+                        app.is_paused = 0;
+                    }
                 }
             }
         }
@@ -1357,6 +1495,7 @@ int main(int argc, char** argv) {
     glDeleteProgram(blit_prog);
     glDeleteProgram(dim_prog);
     glDeleteProgram(crt_prog);
+    glDeleteProgram(static_prog);
     glDeleteFramebuffers(1, &ui_fbo);
     glDeleteTextures(1, &ui_tex);
 
