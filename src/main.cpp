@@ -370,6 +370,8 @@ struct App {
     int is_paused = 0;
     int vid_w = 0, vid_h = 0;
 
+    ChannelSfx sfx;
+
     bool has_media() const { return !lib.shows.empty(); }
 
     const Episode* current_ep() const {
@@ -459,6 +461,8 @@ struct App {
         static_start = now;
         ch_stamp_start = now;
         ch_stamp_until = now + 2.6f;
+
+        if (state.channel_sfx) sfx.play();
 
         auto it = state.show_resume.find(lib.shows[next_sh].key);
         if (it != state.show_resume.end()) {
@@ -720,6 +724,7 @@ int main(int argc, char** argv) {
 
     // Ensure backlight is ON at boot
     Backlight::set_on(true, app.is_pi);
+    app.sfx.init(app.is_pi);
 
     // Hardware inputs
     EvdevTouch touch;
@@ -1485,11 +1490,15 @@ int main(int argc, char** argv) {
                     app.apply_zoom();
                     app.state.save();
                 }
-                if (ImGui::Checkbox("CRT Scanlines", &app.state.scanlines)) {
+                if (ImGui::Checkbox("Scanlines", &app.state.scanlines)) {
                     app.state.save();
                 }
-                ImGui::SameLine(0.0f, 24.0f);
-                if (ImGui::Checkbox("Edge Vignette", &app.state.vignette)) {
+                ImGui::SameLine(0.0f, 18.0f);
+                if (ImGui::Checkbox("Vignette", &app.state.vignette)) {
+                    app.state.save();
+                }
+                ImGui::SameLine(0.0f, 18.0f);
+                if (ImGui::Checkbox("Ch SFX", &app.state.channel_sfx)) {
                     app.state.save();
                 }
 
