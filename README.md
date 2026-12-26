@@ -43,6 +43,12 @@ If you're planning a build and want advice on parts, wiring, or enclosure tweaks
 - **Library:** Switch shows with `<` / `>`, tap season pills, drag anywhere on either list to scroll, tap an episode to play/resume.
 - **Settings (gear icon):** Brightness, HUD auto-hide (`3s / 5s / 8s / Stay`), Sleep Timer (`Off / 15m / 30m / 60m / 90m`), Debug overlay (FPS / frame time / video resolution), `Fill 4:3 (Zoom)`, `Scanlines`, `Vignette`, `Ch SFX`, Rescan Library, Sleep, Safe Shutdown, and Exit.
 - **Physical switch:** Pushed in (`lo`) = awake/playing; popped out (`hi`) = CRT collapse, paused, backlight off. If booted with the switch out, playback stays paused with the backlight off.
+- **Library long-press (0.5s hold):**
+  - **Episode row:** `Play Once (Keep My Spot)`, `Mark Watched`/`Unwatched`, `Mark Prior Episodes Watched`, or `Reset Episode Progress`.
+  - **Season pill:** `Mark Season Watched` or `Reset Season Progress` (season pills also show a subtle progress underline).
+  - **Show title:** `Jump to First Unwatched` or `Reset Show Progress` (completed shows display a rewatch count like `(2x)` and reset automatically at the end of the final episode).
+- **Breadcrumb:** Jumping ahead within a show displays a `Back to SXXEYY` pill at the top of the Library so you never lose your binge spot.
+- **Settings → Reset History:** 2-step confirmation to clear all watch progress while keeping display/audio settings intact.
 
 ## Initial Install Guide
 
@@ -53,6 +59,14 @@ Flash **Raspberry Pi OS Lite** (Debian Trixie recommended; 64-bit and 32-bit bot
 Create a separate **FAT32 partition** on the SD card for your media (for example with GParted after flashing, leaving the root `ext4` partition around 16 GB). Keeping media on a separate partition mounted read-only while watch state lives on `ext4` protects your library from corruption on sudden unplugs.
 
 > **Optional boot splash (`/opt/splash.png`):** If you want a custom splash image displayed during early boot before LittleFriend starts, you can place a PNG at `/opt/splash.png` and invoke it with a lightweight framebuffer viewer (such as `fbi` in an early systemd unit) or `plymouth`. Splash setup is not bundled with this repo.
+
+Note: For SD card longevity on unexpected power cuts, use a **High Endurance microSD card** and add `noatime` to your root `/` entry in `/etc/fstab` (stops Linux from writing access timestamps on every read):
+
+```text
+PARTUUID=<your-root-partuuid>  /  ext4  defaults,noatime  0  1
+```
+
+Feel free to do this in Step 4 when you're mounting the `/video` partition, since you have to edit `/etc/fstab` there anyways.
 
 ### 2. Configure Display & Audio
 
