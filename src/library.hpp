@@ -226,6 +226,8 @@ public:
 
     std::map<std::string, ShowResume> show_resume;
     std::map<std::string, EpProgress> ep_progress;
+    std::map<std::string, ShowResume> prev_resume;  // 1-slot "Back to S02E04" breadcrumb
+    std::map<std::string, int> times_completed;     // full show rewatch count
 
     void load(const std::string& path) {
         filepath = path;
@@ -254,6 +256,17 @@ public:
                                       v.value("watched", false)};
                 }
             }
+            if (d.contains("prev_resume") && d["prev_resume"].is_object()) {
+             for (auto& [k, v] : d["prev_resume"].items()) {
+                 prev_resume[k] = {v.value("rel_path", ""), v.value("pos_sec", 0.0)};
+             }
+            }
+            if (d.contains("times_completed") && d["times_completed"].is_object()) {
+                for (auto& [k, v] : d["times_completed"].items()) {
+                    if (v.is_number_integer()) times_completed[k] = v.get<int>();
+                }
+            }
+
             std::printf("[State] Loaded from %s\n", path.c_str());
         } catch (const std::exception& ex) {
             std::printf("[State] Corrupt state ignored: %s\n", ex.what());
@@ -267,7 +280,98 @@ public:
         auto& ep = ep_progress[rel_path];
         ep.pos_sec = mark_watched ? 0.0 : pos_sec;
         if (dur_sec > 0.0) ep.dur_sec = dur_sec;
-        if (mark_watched) ep.watched = true;
+        if (mark_watched) {
+            ep.watched = true;
+        } else if (ep.watched && pos_sec >= 30.0) {
+            // Rewatching a previously finished episode switches back to live amber progress
+            ep.watched = false;
+        }
+    }
+
+    void set_watched(const Episode& ep, bool watched) {
+        auto& p = ep_progress[ep.rel_path];
+        p.watched = watched;
+        p.pos_sec = 0.0;
+        if (ep.duration_sec > 0.0) p.dur_sec = ep.duration_sec;
+        save();
+    }
+
+    void reset_episode(const Episode& ep) {
+        ep_progress.erase(ep.rel_path);
+        auto it = show_resume.find(ep.show_key);
+        if (it != show_resume.end() && it->second.rel_path == ep.rel_path) {
+            it->second.pos_sec = 0.0;
+        }
+        save();
+    }
+
+    void mark_prior_watched(const Show& show, int target_se, int target_ep) {
+        for (int si = 0; si <= target_se && si < static_cast<int>(show.seasons.size()); ++si) {
+            const auto& se = show.seasons[si];
+            int limit = (si < target_se) ? static_cast<int>(se.episodes.size()) : target_ep;
+            for (int ei = 0; ei < limit && ei < static_cast<int>(se.episodes.size()); ++ei) {
+                auto& p = ep_progress[se.episodes[ei].rel_path];
+                p.watched = true;
+                p.pos_sec = 0.0;
+                if (se.episodes[ei].duration_sec > 0.0) p.dur_sec = se.episodes[ei].duration_sec;
+            }
+        }
+        save();
+    }
+
+    void mark_season_watched(const Season& se) {
+        for (const auto& ep : se.episodes) {
+            auto& p = ep_progress[ep.rel_path];
+            p.watched = true;
+            p.pos_sec = 0.0;
+            if (ep.duration_sec > 0.0) p.dur_sec = ep.duration_sec;
+        }
+        save();
+    }
+
+    void reset_season(const Show& show, int se_idx) {
+        if (se_idx < 0 || se_idx >= static_cast<int>(show.seasons.size())) return;
+        for (const auto& ep : show.seasons[se_idx].episodes) {
+            ep_progress.erase(ep.rel_path);
+        }
+        save();
+    }
+
+    void reset_show(const Show& show, bool clear_resume = true) {
+        for (const auto& se : show.seasons) {
+            for (const auto& ep : se.episodes) {
+                ep_progress.erase(ep.rel_path);
+            }
+        }
+        if (clear_resume) {
+            show_resume.erase(show.key);
+            prev_resume.erase(show.key);
+        }
+        save();
+    }
+
+    void reset_all_history() {
+        show_resume.clear();
+        prev_resume.clear();
+        ep_progress.clear();
+        times_completed.clear();
+        save();
+    }
+
+    bool find_first_unwatched(const Show& show, int& out_se, int& out_ep) const {
+        for (size_t si = 0; si < show.seasons.size(); ++si) {
+            for (size_t ei = 0; ei < show.seasons[si].episodes.size(); ++ei) {
+                auto it = ep_progress.find(show.seasons[si].episodes[ei].rel_path);
+                if (it == ep_progress.end() || !it->second.watched) {
+                    out_se = static_cast<int>(si);
+                    out_ep = static_cast<int>(ei);
+                    return true;
+                }
+            }
+        }
+        out_se = 0;
+        out_ep = 0;
+        return false;
     }
 
     void save() const {
@@ -293,6 +397,17 @@ public:
             ep[k] = {{"pos_sec", v.pos_sec}, {"dur_sec", v.dur_sec}, {"watched", v.watched}};
         }
         d["ep_progress"] = ep;
+        json pr = json::object();
+        for (const auto& [k, v] : prev_resume) {
+            pr[k] = {{"rel_path", v.rel_path}, {"pos_sec", v.pos_sec}};
+        }
+        d["prev_resume"] = pr;
+
+        json tc = json::object();
+        for (const auto& [k, v] : times_completed) {
+            tc[k] = v;
+        }
+        d["times_completed"] = tc;
 
         fs::path target(filepath);
         fs::path tmp = target.parent_path() / (target.filename().string() + ".tmp");

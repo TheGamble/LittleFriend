@@ -111,6 +111,11 @@ static GLuint create_dim_program(GLint& out_pos, GLint& out_alpha) {
     return prog;
 }
 enum class CrtAnim { None, PowerOff, PowerOn };
+enum class ActionSheet { None, Episode, Season, Show };
+
+static bool hit_rect(ImVec2 pmin, ImVec2 pmax, float x, float y) {
+    return x >= pmin.x && x <= pmax.x && y >= pmin.y && y <= pmax.y;
+}
 
 static GLuint create_crt_program(GLint& out_pos, GLint& out_uv, GLint& out_sx,
                                  GLint& out_sy, GLint& out_glow, GLint& out_mask) {
@@ -339,6 +344,14 @@ struct App {
     int browse_season = 0;
     bool scroll_to_active = false;
 
+    bool play_once_active = false;
+    bool confirm_reset_history = false;
+
+    ActionSheet sheet = ActionSheet::None;
+    int sheet_show = 0;
+    int sheet_season = 0;
+    int sheet_ep = 0;
+
     UIMode mode = UIMode::HUD;
     UIMode pre_sleep_mode = UIMode::Hidden;
     float hud_hide_at = 0.0f;
@@ -389,18 +402,22 @@ struct App {
 
     void apply_zoom() {
         double ps = state.fill_4x3 ? 1.0 : 0.0;
-        mpv_set_property(mpv, "panscan", MPV_FORMAT_DOUBLE, &ps);
+        int rc = mpv_set_property(mpv, "panscan", MPV_FORMAT_DOUBLE, &ps);
+        std::printf("[Zoom] panscan=%.1f (rc=%d)\n", ps, rc);
     }
 
     void save_now(bool mark_watched = false) {
-        if (const Episode* ep = current_ep()) {
-            state.update_episode(ep->show_key, ep->rel_path, cur_time, duration, mark_watched);
+        if (!play_once_active) {
+            if (const Episode* ep = current_ep()) {
+                state.update_episode(ep->show_key, ep->rel_path, cur_time, duration, mark_watched);
+            }
         }
         state.save();
     }
 
     void play_index(int sh_idx, int se_idx, int ep_idx,
-                    double start_sec = 0.0, bool start_paused = false) {
+                    double start_sec = 0.0, bool start_paused = false,
+                    bool play_once = false, bool record_breadcrumb = false) {
         if (!has_media()) return;
         sh_idx = std::clamp(sh_idx, 0, static_cast<int>(lib.shows.size()) - 1);
         const auto& sh = lib.shows[sh_idx];
@@ -408,18 +425,32 @@ struct App {
         const auto& se = sh.seasons[se_idx];
         ep_idx = std::clamp(ep_idx, 0, static_cast<int>(se.episodes.size()) - 1);
 
+        // Record "Back to S02E04" breadcrumb when jumping far within the same show
+        if (record_breadcrumb && !play_once && !play_once_active) {
+            auto rit = state.show_resume.find(sh.key);
+            if (rit != state.show_resume.end()) {
+                int os = 0, ose = 0, oep = 0;
+                if (lib.find_episode(rit->second.rel_path, os, ose, oep) && os == sh_idx) {
+                    bool far_jump = (ose != se_idx) || (std::abs(oep - ep_idx) > 2);
+                    if (far_jump) {
+                        state.prev_resume[sh.key] = rit->second;
+                    }
+                }
+            }
+        }
+
         cur_show = sh_idx;
         cur_season = se_idx;
         cur_ep = ep_idx;
         browse_show = sh_idx;
         browse_season = se_idx;
+        play_once_active = play_once;
 
         const Episode& ep = se.episodes[ep_idx];
         cur_time = start_sec;
         duration = ep.duration_sec;
         is_paused = start_paused ? 1 : 0;
 
-        // Set pause state BEFORE loadfile so cold boot / OFF switch makes zero sound
         mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &is_paused);
 
         if (start_sec > 1.0) {
@@ -431,11 +462,14 @@ struct App {
             mpv_command(mpv, cmd);
         }
 
-        state.update_episode(ep.show_key, ep.rel_path, start_sec, ep.duration_sec, false);
+        if (!play_once) {
+            state.update_episode(ep.show_key, ep.rel_path, start_sec, ep.duration_sec, false);
+        }
         state.save();
-        std::printf("[Play] %s S%02dE%02d - %s (start=%.1fs%s)\n",
+        std::printf("[Play] %s S%02dE%02d - %s (start=%.1fs%s%s)\n",
                     ep.show_title.c_str(), ep.season, ep.episode, ep.title.c_str(),
-                    start_sec, start_paused ? ", paused" : "");
+                    start_sec, start_paused ? ", paused" : "",
+                    play_once ? ", once" : "");
     }
 
     void restore_last(bool start_paused = false) {
@@ -483,6 +517,22 @@ struct App {
 
     void advance_episode(bool mark_current_watched) {
         if (!has_media()) return;
+
+        // Finishing a one-off "Play Once" episode returns right back to your saved spot
+        if (play_once_active) {
+            play_once_active = false;
+            auto it = state.show_resume.find(lib.shows[cur_show].key);
+            if (it != state.show_resume.end()) {
+                int s = 0, se = 0, e = 0;
+                if (lib.find_episode(it->second.rel_path, s, se, e)) {
+                    play_index(s, se, e, it->second.pos_sec);
+                    return;
+                }
+            }
+            play_index(cur_show, 0, 0, 0.0);
+            return;
+        }
+
         if (mark_current_watched) save_now(true);
 
         const auto& sh = lib.shows[cur_show];
@@ -492,8 +542,12 @@ struct App {
         } else if (cur_season + 1 < static_cast<int>(sh.seasons.size())) {
             play_index(cur_show, cur_season + 1, 0, 0.0);
         } else {
-            // Wrap to start of show
+            // Finished the entire show: bump rewatch counter, clear watched flags, restart S01E01
+            state.times_completed[sh.key] += 1;
+            state.reset_show(sh, true);
             play_index(cur_show, 0, 0, 0.0);
+            std::printf("[Library] Completed %s (%dx) -> starting fresh rewatch\n",
+                        sh.title.c_str(), state.times_completed[sh.key]);
         }
     }
 
@@ -710,6 +764,7 @@ int main(int argc, char** argv) {
     mpv_set_option_string(app.mpv, "osd-level", "0");
     mpv_set_option_string(app.mpv, "keep-open", "no");
     mpv_set_option_string(app.mpv, "msg-level", "all=warn");
+    mpv_set_option_string(app.mpv, "panscan", app.state.fill_4x3 ? "1.0" : "0.0");
 
     if (mpv_initialize(app.mpv) < 0) {
         std::fprintf(stderr, "mpv_initialize failed\n");
@@ -774,7 +829,14 @@ int main(int argc, char** argv) {
     bool drag_active = false;
     float drag_start_y = 0.0f;
     float drag_last_y = 0.0f;
-    float scroll_dy = 0.0f;  // consumed once per frame by active child list
+    float scroll_dy = 0.0f;
+
+    float touch_down_at = 0.0f;
+    float touch_hold_x = 0.0f, touch_hold_y = 0.0f;
+    bool touch_held = false;
+    bool long_press_fired = false;
+    bool pending_long_press = false;
+    float lp_x = 0.0f, lp_y = 0.0f;
 
     while (g_running) {
         now = SDL_GetTicks() / 1000.0f;
@@ -845,6 +907,13 @@ int main(int argc, char** argv) {
                         drag_start_y = te.y;
                         drag_last_y = te.y;
                         drag_active = false;
+
+                        touch_down_at = now;
+                        touch_hold_x = te.x;
+                        touch_hold_y = te.y;
+                        touch_held = (app.mode == UIMode::Library && app.sheet == ActionSheet::None);
+                        long_press_fired = false;
+
                         io.AddMousePosEvent(te.x, te.y);
 
                         if (app.mode == UIMode::Hidden) {
@@ -857,16 +926,19 @@ int main(int argc, char** argv) {
                             io.AddMouseButtonEvent(0, true);
                         }
                     } else if (!te.down && prev_down) {
+                        touch_held = false;
                         if (drag_active) {
                             // Release off-screen so ImGui resets active button without clicking it
                             io.AddMousePosEvent(-10000.0f, -10000.0f);
                             io.AddMouseButtonEvent(0, false);
-                        } else if (!wake_tap_consumed) {
+                        } else if (!wake_tap_consumed && !long_press_fired) {
+                            // Long-press already released off-screen when the sheet opened
                             io.AddMousePosEvent(te.x, te.y);
                             io.AddMouseButtonEvent(0, false);
                         }
                         wake_tap_consumed = false;
                         drag_active = false;
+                        long_press_fired = false;
                     }
                     prev_down = te.down;
                 } else if (prev_down) {
@@ -876,13 +948,29 @@ int main(int argc, char** argv) {
                         drag_active = true;
                     }
                     if (drag_active) {
+                        touch_held = false;
                         scroll_dy += dy;
                     } else {
+                        touch_hold_x = te.x;
+                        touch_hold_y = te.y;
                         io.AddMousePosEvent(te.x, te.y);
                     }
                     if (app.mode == UIMode::HUD) app.reset_hud_timer(now);
                 }
             }
+        }
+
+        // Fire Library long-press (0.5s stationary hold) and cancel ImGui click
+        if (touch_held && !drag_active && !long_press_fired &&
+            app.mode == UIMode::Library && app.sheet == ActionSheet::None &&
+            (now - touch_down_at) >= 0.50f) {
+            long_press_fired = true;
+            touch_held = false;
+            pending_long_press = true;
+            lp_x = touch_hold_x;
+            lp_y = touch_hold_y;
+            io.AddMousePosEvent(-10000.0f, -10000.0f);
+            io.AddMouseButtonEvent(0, false);
         }
 
         // Idle low-power loop while sleeping
@@ -1192,7 +1280,8 @@ int main(int argc, char** argv) {
                 const Episode* ep = app.current_ep();
                 char header[160] = "No media found";
                 if (ep) {
-                    std::snprintf(header, sizeof(header), "%s  S%02dE%02d - %s",
+                    std::snprintf(header, sizeof(header), "%s%s  S%02dE%02d - %s",
+                                  app.play_once_active ? "[Once] " : "",
                                   ep->show_title.c_str(), ep->season, ep->episode, ep->title.c_str());
                 }
                 char t_cur[16], t_dur[16], t_str[40];
@@ -1289,8 +1378,10 @@ int main(int argc, char** argv) {
                 ImGui::PopStyleVar();
             }
 
-            // ---- MODE: LIBRARY (Show / Season / Drag-scrollable text-only Episodes) ----
+            // ---- MODE: LIBRARY (Show / Season underlines / Breadcrumb / Long-Press Sheets) ----
             else if (app.mode == UIMode::Library) {
+                const bool sheet_open = (app.sheet != ActionSheet::None);
+
                 ImGui::SetNextWindowPos(ImVec2(SAFE_X, SAFE_Y));
                 ImGui::SetNextWindowSize(ImVec2(UI_W - 2.0f * SAFE_X, UI_H - 2.0f * SAFE_Y));
                 ImGui::Begin("##library", nullptr,
@@ -1298,15 +1389,17 @@ int main(int argc, char** argv) {
                              ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                              ImGuiWindowFlags_NoScrollbar);
 
+                if (sheet_open) ImGui::BeginDisabled(true);
+
                 if (!app.has_media()) {
                     ImGui::TextColored(COL_AMBER, "No videos found in /video");
                     ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 90.0f);
                     if (ImGui::Button("Rescan", ImVec2(90.0f, 40.0f))) app.lib.load(media_root);
                 } else {
-                    // Clean aligned header bar: [<] [>] Show Name     [X]
                     const float top_h = 42.0f;
                     const float row_y = ImGui::GetCursorPosY();
                     int n_shows = static_cast<int>(app.lib.shows.size());
+                    const auto& show = app.lib.shows[app.browse_show];
 
                     if (ImGui::Button("<", ImVec2(44.0f, top_h)) && n_shows > 1) {
                         app.browse_show = (app.browse_show - 1 + n_shows) % n_shows;
@@ -1318,12 +1411,29 @@ int main(int argc, char** argv) {
                         app.browse_show = (app.browse_show + 1) % n_shows;
                         app.browse_season = 0;
                     }
+
+                    // Show title (+ rewatch count if completed >= 1); long-press opens Show sheet
+                    int comp = 0;
+                    auto cit = app.state.times_completed.find(show.key);
+                    if (cit != app.state.times_completed.end()) comp = cit->second;
+                    char title_buf[128];
+                    if (comp > 0) {
+                        std::snprintf(title_buf, sizeof(title_buf), "%s  (%dx)", show.title.c_str(), comp);
+                    } else {
+                        std::snprintf(title_buf, sizeof(title_buf), "%s", show.title.c_str());
+                    }
+
                     ImGui::SameLine(0.0f, 12.0f);
                     ImGui::SetCursorPosY(row_y + 9.0f);
                     ImGui::PushStyleColor(ImGuiCol_Text, COL_AMBER_HI);
-                    const std::string& sname = app.lib.shows[app.browse_show].title;
-                    ImGui::TextUnformatted(sname.c_str());
+                    ImGui::TextUnformatted(title_buf);
                     ImGui::PopStyleColor();
+                    if ((pending_long_press && hit_rect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), lp_x, lp_y)) ||
+                        (!sheet_open && ImGui::IsItemClicked(ImGuiMouseButton_Right))) {
+                        app.sheet = ActionSheet::Show;
+                        app.sheet_show = app.browse_show;
+                        pending_long_press = false;
+                    }
 
                     ImGui::SameLine();
                     ImGui::SetCursorPos(ImVec2(ImGui::GetWindowContentRegionMax().x - 46.0f, row_y));
@@ -1335,35 +1445,100 @@ int main(int argc, char** argv) {
                     ImGui::SetCursorPosY(row_y + top_h + 6.0f);
                     ImGui::Separator();
 
-                    const auto& show = app.lib.shows[app.browse_show];
+                    // Optional 1-slot "Back to S02E04" breadcrumb pill
+                    auto pit_prev = app.state.prev_resume.find(show.key);
+                    if (pit_prev != app.state.prev_resume.end()) {
+                        int bs = 0, bse = 0, bep = 0;
+                        if (app.lib.find_episode(pit_prev->second.rel_path, bs, bse, bep) && bs == app.browse_show) {
+                            const auto& be = app.lib.shows[bs].seasons[bse].episodes[bep];
+                            char bmsg[96];
+                            std::snprintf(bmsg, sizeof(bmsg), "Back to S%02dE%02d - %s",
+                                          be.season, be.episode, be.title.c_str());
+                            float bw = ImGui::GetContentRegionAvail().x - 44.0f;
+                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.20f, 0.14f, 0.96f));
+                            ImGui::PushStyleColor(ImGuiCol_Text, COL_AMBER_HI);
+                            if (ImGui::Button(bmsg, ImVec2(bw, 34.0f))) {
+                                double back_pos = pit_prev->second.pos_sec;
+                                app.state.prev_resume.erase(show.key);
+                                app.play_index(bs, bse, bep, back_pos, false, false, false);
+                                app.mode = UIMode::Hidden;
+                            }
+                            ImGui::PopStyleColor(2);
+                            ImGui::SameLine(0.0f, 6.0f);
+                            if (ImGui::Button("x##clrprev", ImVec2(38.0f, 34.0f))) {
+                                app.state.prev_resume.erase(show.key);
+                                app.state.save();
+                            }
+                        } else {
+                            app.state.prev_resume.erase(show.key);
+                        }
+                    }
 
-                    // Left column: Season pills (drag-scrollable directly on buttons)
+                    // Left column: Season pills w/ 3px progress underlines (drag-scrollable)
                     ImGui::BeginChild("##seasons", ImVec2(82.0f, 0.0f), false);
-                    if (drag_active && std::fabs(scroll_dy) > 0.0f &&
+                    if (!sheet_open && drag_active && std::fabs(scroll_dy) > 0.0f &&
                         ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows |
                                                ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
                         ImGui::SetScrollY(ImGui::GetScrollY() - scroll_dy);
                     }
                     for (size_t j = 0; j < show.seasons.size(); ++j) {
+                        const auto& se_item = show.seasons[j];
                         bool active = (static_cast<int>(j) == app.browse_season);
                         if (active) {
                             ImGui::PushStyleColor(ImGuiCol_Button, COL_AMBER);
                             ImGui::PushStyleColor(ImGuiCol_Text, COL_DARK_TXT);
                         }
+                        ImVec2 sp = ImGui::GetCursorScreenPos();
+                        float sw_p = ImGui::GetContentRegionAvail().x;
+                        const float sh_p = 46.0f;
+
                         char slbl[24];
-                        std::snprintf(slbl, sizeof(slbl), "S %d", show.seasons[j].number);
-                        if (ImGui::Button(slbl, ImVec2(-1.0f, 46.0f))) {
+                        std::snprintf(slbl, sizeof(slbl), "S %d", se_item.number);
+                        if (ImGui::Button(slbl, ImVec2(sw_p, sh_p))) {
                             app.browse_season = static_cast<int>(j);
                         }
                         if (active) ImGui::PopStyleColor(2);
+
+                        if ((pending_long_press && hit_rect(sp, ImVec2(sp.x + sw_p, sp.y + sh_p), lp_x, lp_y)) ||
+                            (!sheet_open && ImGui::IsItemClicked(ImGuiMouseButton_Right))) {
+                            app.sheet = ActionSheet::Season;
+                            app.sheet_show = app.browse_show;
+                            app.sheet_season = static_cast<int>(j);
+                            pending_long_press = false;
+                        }
+
+                        // Season completion underline
+                        int s_total = static_cast<int>(se_item.episodes.size());
+                        int s_watched = 0;
+                        int s_started = 0;
+                        for (const auto& ep_c : se_item.episodes) {
+                            auto it = app.state.ep_progress.find(ep_c.rel_path);
+                            if (it != app.state.ep_progress.end()) {
+                                if (it->second.watched) ++s_watched;
+                                else if (it->second.pos_sec > 5.0) ++s_started;
+                            }
+                        }
+                        if (s_total > 0 && (s_watched > 0 || s_started > 0)) {
+                            float sfrac = std::clamp(
+                                (s_watched + 0.5f * s_started) / static_cast<float>(s_total), 0.0f, 1.0f);
+                            bool s_done = (s_watched == s_total);
+                            ImDrawList* sdl = ImGui::GetWindowDrawList();
+                            float by = sp.y + sh_p - 4.0f;
+                            sdl->AddRectFilled(
+                                ImVec2(sp.x + 5.0f, by),
+                                ImVec2(sp.x + 5.0f + (sw_p - 10.0f) * sfrac, by + 3.0f),
+                                s_done ? IM_COL32(80, 190, 115, 235)
+                                       : (active ? IM_COL32(25, 20, 15, 190) : IM_COL32(230, 120, 35, 235)),
+                                2.0f);
+                        }
                     }
                     ImGui::EndChild();
 
                     ImGui::SameLine();
 
-                    // Right column: Episodes w/ progress bars (drag-scrollable directly on rows)
+                    // Right column: Episodes w/ progress bars (drag-scrollable + long-press)
                     ImGui::BeginChild("##episodes", ImVec2(0.0f, 0.0f), false);
-                    if (drag_active && std::fabs(scroll_dy) > 0.0f &&
+                    if (!sheet_open && drag_active && std::fabs(scroll_dy) > 0.0f &&
                         ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows |
                                                ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
                         ImGui::SetScrollY(ImGui::GetScrollY() - scroll_dy);
@@ -1402,6 +1577,15 @@ int main(int argc, char** argv) {
                         ImGui::PopStyleVar();
                         if (is_cur) ImGui::PopStyleColor();
 
+                        if ((pending_long_press && hit_rect(bp, ImVec2(bp.x + row_w, bp.y + row_h), lp_x, lp_y)) ||
+                            (!sheet_open && ImGui::IsItemClicked(ImGuiMouseButton_Right))) {
+                            app.sheet = ActionSheet::Episode;
+                            app.sheet_show = app.browse_show;
+                            app.sheet_season = app.browse_season;
+                            app.sheet_ep = static_cast<int>(k);
+                            pending_long_press = false;
+                        }
+
                         if (frac > 0.02f || watched) {
                             ImDrawList* edl = ImGui::GetWindowDrawList();
                             float bar_y = bp.y + row_h - 4.0f;
@@ -1422,14 +1606,103 @@ int main(int argc, char** argv) {
                                                 ? pit->second.pos_sec
                                                 : 0.0;
                             app.play_index(app.browse_show, app.browse_season,
-                                           static_cast<int>(k), resume);
+                                           static_cast<int>(k), resume, false, false, true);
                             app.mode = UIMode::Hidden;
                         }
                     }
                     ImGui::EndChild();
                 }
 
+                if (sheet_open) ImGui::EndDisabled();
                 ImGui::End();
+
+                // Clear unhandled long-press so it doesn't linger past this frame
+                pending_long_press = false;
+
+                // ---- Long-Press Action Sheet Overlay ----
+                if (app.sheet != ActionSheet::None && app.has_media()) {
+                    const float aw = 410.0f;
+                    const float ah = (app.sheet == ActionSheet::Episode) ? 316.0f : 230.0f;
+                    ImGui::SetNextWindowPos(ImVec2((UI_W - aw) * 0.5f, (UI_H - ah) * 0.5f));
+                    ImGui::SetNextWindowSize(ImVec2(aw, ah));
+                    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.08f, 0.09f, 0.13f, 0.97f));
+                    ImGui::Begin("##actionsheet", nullptr,
+                                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                 ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                 ImGuiWindowFlags_NoScrollbar);
+
+                    const auto& sh_t = app.lib.shows[app.sheet_show];
+
+                    if (app.sheet == ActionSheet::Episode) {
+                        const auto& ep_t = sh_t.seasons[app.sheet_season].episodes[app.sheet_ep];
+                        auto pit = app.state.ep_progress.find(ep_t.rel_path);
+                        bool w = (pit != app.state.ep_progress.end() && pit->second.watched);
+
+                        ImGui::TextColored(COL_AMBER_HI, "S%02dE%02d - %s",
+                                           ep_t.season, ep_t.episode, ep_t.title.c_str());
+                        ImGui::Separator();
+
+                        if (ImGui::Button("Play Once (Keep My Spot)", ImVec2(-1.0f, 44.0f))) {
+                            app.play_index(app.sheet_show, app.sheet_season, app.sheet_ep,
+                                           0.0, false, true, false);
+                            app.sheet = ActionSheet::None;
+                            app.mode = UIMode::Hidden;
+                        }
+                        if (ImGui::Button(w ? "Mark Unwatched" : "Mark Watched", ImVec2(-1.0f, 44.0f))) {
+                            app.state.set_watched(ep_t, !w);
+                            app.sheet = ActionSheet::None;
+                        }
+                        if (ImGui::Button("Mark Prior Episodes Watched", ImVec2(-1.0f, 44.0f))) {
+                            app.state.mark_prior_watched(sh_t, app.sheet_season, app.sheet_ep);
+                            app.sheet = ActionSheet::None;
+                        }
+                        if (ImGui::Button("Reset Episode Progress", ImVec2(-1.0f, 44.0f))) {
+                            app.state.reset_episode(ep_t);
+                            app.sheet = ActionSheet::None;
+                        }
+                        if (ImGui::Button("Cancel", ImVec2(-1.0f, 40.0f))) {
+                            app.sheet = ActionSheet::None;
+                        }
+                    } else if (app.sheet == ActionSheet::Season) {
+                        const auto& se_t = sh_t.seasons[app.sheet_season];
+                        ImGui::TextColored(COL_AMBER_HI, "%s  -  Season %d",
+                                           sh_t.title.c_str(), se_t.number);
+                        ImGui::Separator();
+
+                        if (ImGui::Button("Mark Season Watched", ImVec2(-1.0f, 46.0f))) {
+                            app.state.mark_season_watched(se_t);
+                            app.sheet = ActionSheet::None;
+                        }
+                        if (ImGui::Button("Reset Season Progress", ImVec2(-1.0f, 46.0f))) {
+                            app.state.reset_season(sh_t, app.sheet_season);
+                            app.sheet = ActionSheet::None;
+                        }
+                        if (ImGui::Button("Cancel", ImVec2(-1.0f, 42.0f))) {
+                            app.sheet = ActionSheet::None;
+                        }
+                    } else if (app.sheet == ActionSheet::Show) {
+                        ImGui::TextColored(COL_AMBER_HI, "%s", sh_t.title.c_str());
+                        ImGui::Separator();
+
+                        if (ImGui::Button("Jump to First Unwatched", ImVec2(-1.0f, 46.0f))) {
+                            int fse = 0, fep = 0;
+                            app.state.find_first_unwatched(sh_t, fse, fep);
+                            app.play_index(app.sheet_show, fse, fep, 0.0, false, false, true);
+                            app.sheet = ActionSheet::None;
+                            app.mode = UIMode::Hidden;
+                        }
+                        if (ImGui::Button("Reset Show Progress", ImVec2(-1.0f, 46.0f))) {
+                            app.state.reset_show(sh_t, true);
+                            app.sheet = ActionSheet::None;
+                        }
+                        if (ImGui::Button("Cancel", ImVec2(-1.0f, 42.0f))) {
+                            app.sheet = ActionSheet::None;
+                        }
+                    }
+
+                    ImGui::End();
+                    ImGui::PopStyleColor();
+                }
             }
 
            // ---- MODE: SETTINGS (Clock, Brightness, Auto-Hide, Sleep Timer, Toggles, Power) ----
@@ -1541,26 +1814,38 @@ int main(int argc, char** argv) {
 
                 ImGui::Separator();
 
-                float hw = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
-                if (ImGui::Button("Rescan Library", ImVec2(hw, 40.0f))) {
+                float avail_s = ImGui::GetContentRegionAvail().x;
+                float tw = (avail_s - 16.0f) / 3.0f;
+                float hw = (avail_s - 8.0f) * 0.5f;
+
+                if (ImGui::Button("Rescan", ImVec2(tw, 40.0f))) {
                     app.save_now(false);
                     app.lib.load(media_root);
                     app.restore_last();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("Sleep (Screen Off)", ImVec2(hw, 40.0f))) {
+                if (ImGui::Button("Reset History", ImVec2(tw, 40.0f))) {
+                    app.confirm_reset_history = true;
+                    app.confirm_shutdown = false;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Sleep", ImVec2(tw, 40.0f))) {
                     app.enter_sleep(now);
                 }
 
-                if (!app.confirm_shutdown) {
-                    if (ImGui::Button("Shut Down TV", ImVec2(hw, 40.0f))) {
-                        app.confirm_shutdown = true;
+                if (app.confirm_reset_history) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.20f, 0.18f, 1.0f));
+                    if (ImGui::Button("Confirm Reset All", ImVec2(hw, 40.0f))) {
+                        app.state.reset_all_history();
+                        app.play_once_active = false;
+                        app.confirm_reset_history = false;
                     }
+                    ImGui::PopStyleColor();
                     ImGui::SameLine();
-                    if (ImGui::Button("Exit App", ImVec2(hw, 40.0f))) {
-                        g_running = false;
+                    if (ImGui::Button("Cancel", ImVec2(hw, 40.0f))) {
+                        app.confirm_reset_history = false;
                     }
-                } else {
+                } else if (app.confirm_shutdown) {
                     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.20f, 0.18f, 1.0f));
                     if (ImGui::Button("Confirm Power Off", ImVec2(hw, 40.0f))) {
                         app.trigger_shutdown(now);
@@ -1569,6 +1854,15 @@ int main(int argc, char** argv) {
                     ImGui::SameLine();
                     if (ImGui::Button("Cancel", ImVec2(hw, 40.0f))) {
                         app.confirm_shutdown = false;
+                    }
+                } else {
+                    if (ImGui::Button("Shut Down TV", ImVec2(hw, 40.0f))) {
+                        app.confirm_shutdown = true;
+                        app.confirm_reset_history = false;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Exit App", ImVec2(hw, 40.0f))) {
+                        g_running = false;
                     }
                 }
 
